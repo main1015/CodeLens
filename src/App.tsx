@@ -10,11 +10,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { DEMO_SNAPSHOT } from './data/demoSnapshot';
 import type {
   AgentConnectionState,
+  AiConfig,
   CircularGroup,
   ExplainRequestPayload,
   FileChangeEvent,
@@ -32,7 +34,9 @@ import { LiveChangesView } from './components/LiveChangesView';
 import { AgentSetupView } from './components/AgentSetupView';
 import { FileInspectorDrawer } from './components/FileInspectorDrawer';
 import { AiExplainDrawer } from './components/AiExplainDrawer';
+import { AiSettingsView } from './components/AiSettingsView';
 import { ExportReportModal } from './components/ExportReportModal';
+import { formatActiveModelLabel, loadAiConfig, PROVIDER_META, saveAiConfig } from './utils/aiConfig';
 
 const NAV_ITEMS: Array<{ key: ViewRoute; label: string; icon: typeof LayoutDashboard }> = [
   { key: 'overview', label: '概览总览', icon: LayoutDashboard },
@@ -41,6 +45,7 @@ const NAV_ITEMS: Array<{ key: ViewRoute; label: string; icon: typeof LayoutDashb
   { key: 'files', label: '文件与函数', icon: FileCode2 },
   { key: 'changes', label: '实时变动', icon: Activity },
   { key: 'agent', label: '本地 Agent', icon: Plug },
+  { key: 'ai', label: 'AI 模型配置', icon: Sparkles },
 ];
 
 const VIEW_TITLES: Record<ViewRoute, string> = {
@@ -50,6 +55,7 @@ const VIEW_TITLES: Record<ViewRoute, string> = {
   files: '文件与函数明细',
   changes: '实时文件变动',
   agent: '本地 Agent 接入',
+  ai: 'AI 模型配置',
 };
 
 export default function App() {
@@ -93,7 +99,9 @@ export default function App() {
   const reconnectTimerRef = useRef<number | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
 
-  // AI Explain Drawer state
+  // AI Explain Drawer & Model Config state
+  const [aiConfig, setAiConfig] = useState<AiConfig>(() => loadAiConfig());
+  const [aiModelLabel, setAiModelLabel] = useState<string>(() => formatActiveModelLabel(loadAiConfig()));
   const [aiOpen, setAiOpen] = useState(false);
   const [aiTitle, setAiTitle] = useState('');
   const [aiSubtitle, setAiSubtitle] = useState('');
@@ -317,6 +325,7 @@ export default function App() {
       setAiOpen(true);
       setAiTitle(title);
       setAiSubtitle(subtitle);
+      setAiModelLabel(formatActiveModelLabel(aiConfig));
       setAiContent('');
       setAiError(null);
       setAiLoading(true);
@@ -325,7 +334,7 @@ export default function App() {
         const response = await fetch('/api/explain', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ ...payload, aiConfig }),
           signal: controller.signal,
         });
 
@@ -351,7 +360,11 @@ export default function App() {
             if (!jsonStr) continue;
             try {
               const evt = JSON.parse(jsonStr);
-              if (evt.type === 'delta' && evt.text) {
+              if (evt.type === 'meta' && evt.provider && evt.model) {
+                const p = evt.provider as keyof typeof PROVIDER_META;
+                const pLabel = PROVIDER_META[p]?.shortLabel || String(evt.provider);
+                setAiModelLabel(`${pLabel} · ${evt.model}`);
+              } else if (evt.type === 'delta' && evt.text) {
                 setAiContent((prev) => prev + evt.text);
               } else if (evt.type === 'error') {
                 setAiError(evt.message || 'AI 解读请求失败。');
@@ -368,8 +381,14 @@ export default function App() {
         setAiLoading(false);
       }
     },
-    []
+    [aiConfig]
   );
+
+  const handleSaveAiConfig = (next: AiConfig) => {
+    setAiConfig(next);
+    saveAiConfig(next);
+    setAiModelLabel(formatActiveModelLabel(next));
+  };
 
   const handleExplainFile = (file: FileNode) => {
     const upstream = snapshot.edges.filter((e) => e.target === file.id).map((e) => e.source);
@@ -793,6 +812,14 @@ export default function App() {
               onRestoreDemo={handleRestoreDemo}
             />
           )}
+
+          {activeView === 'ai' && (
+            <AiSettingsView
+              config={aiConfig}
+              onSave={handleSaveAiConfig}
+              onTestExplain={handleExplainArchitecture}
+            />
+          )}
         </main>
       </div>
 
@@ -814,6 +841,7 @@ export default function App() {
         open={aiOpen}
         title={aiTitle}
         subtitle={aiSubtitle}
+        modelLabel={aiModelLabel}
         content={aiContent}
         loading={aiLoading}
         error={aiError}
@@ -826,6 +854,10 @@ export default function App() {
             const { payload, title, subtitle } = lastAiPayloadRef.current;
             runExplain(payload, title, subtitle);
           }
+        }}
+        onOpenSettings={() => {
+          setAiOpen(false);
+          navigate('ai');
         }}
       />
 

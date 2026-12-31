@@ -1,14 +1,16 @@
-import { AlertCircle, RefreshCw, Sparkles, X } from 'lucide-react';
+import { AlertCircle, RefreshCw, Settings2, Sparkles, X } from 'lucide-react';
 
 interface AiExplainDrawerProps {
   open: boolean;
   title: string;
   subtitle: string;
+  modelLabel?: string;
   content: string;
   loading: boolean;
   error: string | null;
   onClose: () => void;
   onRetry: () => void;
+  onOpenSettings?: () => void;
 }
 
 function renderInlineCode(text: string) {
@@ -47,7 +49,18 @@ function SafeMarkdown({ text }: { text: string }) {
   return <div>{blocks}</div>;
 }
 
-export function AiExplainDrawer({ open, title, subtitle, content, loading, error, onClose, onRetry }: AiExplainDrawerProps) {
+export function AiExplainDrawer({
+  open,
+  title,
+  subtitle,
+  modelLabel,
+  content,
+  loading,
+  error,
+  onClose,
+  onRetry,
+  onOpenSettings,
+}: AiExplainDrawerProps) {
   if (!open) return null;
   return (
     <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-2xl no-print">
@@ -57,7 +70,19 @@ export function AiExplainDrawer({ open, title, subtitle, content, loading, error
           <h3 className="mt-0.5 truncate text-sm font-semibold text-slate-900">{title}</h3>
           <p className="mt-0.5 truncate font-mono text-[11px] text-slate-500">{subtitle}</p>
         </div>
-        <button onClick={onClose} aria-label="关闭 AI 解读面板" className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
+        <div className="flex items-center gap-1">
+          {onOpenSettings && (
+            <button
+              onClick={onOpenSettings}
+              title="配置 AI / 本地模型"
+              aria-label="配置 AI 模型"
+              className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <Settings2 className="h-4 w-4" />
+            </button>
+          )}
+          <button onClick={onClose} aria-label="关闭 AI 解读面板" className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
+        </div>
       </div>
       <div className="flex-1 overflow-y-auto px-5 py-4">
         {error ? (
@@ -67,7 +92,12 @@ export function AiExplainDrawer({ open, title, subtitle, content, loading, error
               <div className="space-y-2 text-xs text-red-800">
                 <p className="font-medium">分析请求未完成</p>
                 <p className="leading-relaxed text-red-700">{error}</p>
-                <button onClick={onRetry} className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"><RefreshCw className="h-3 w-3" />重试</button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button onClick={onRetry} className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"><RefreshCw className="h-3 w-3" />重试</button>
+                  {onOpenSettings && (
+                    <button onClick={onOpenSettings} className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"><Settings2 className="h-3 w-3" />配置模型</button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -87,9 +117,9 @@ export function AiExplainDrawer({ open, title, subtitle, content, loading, error
           </>
         )}
       </div>
-      <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-5 py-3 text-[11px] text-slate-500">
-        <span>结果由服务端模型实时生成，不会保留源码。</span>
-        {!loading && content && <button onClick={onRetry} className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-600 whitespace-nowrap"><RefreshCw className="h-3 w-3" />重新分析</button>}
+      <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50 px-5 py-3 text-[11px] text-slate-500">
+        <span className="truncate font-mono">{modelLabel || '当前模型实时生成'}</span>
+        {!loading && content && <button onClick={onRetry} className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-600 whitespace-nowrap shrink-0"><RefreshCw className="h-3 w-3" />重新分析</button>}
       </div>
     </aside>
   );

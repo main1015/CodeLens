@@ -17,7 +17,8 @@ export type ViewRoute =
   | 'heatmap'
   | 'files'
   | 'changes'
-  | 'agent';
+  | 'agent'
+  | 'ai';
 
 export type FunctionKind =
   | 'function'
@@ -123,9 +124,22 @@ export interface FileChangeEvent {
 
 export type ExplainMode = 'file' | 'function' | 'cycle' | 'architecture';
 
+export type AiProviderType = 'gemini' | 'ollama' | 'openai_compatible';
+
+export interface AiConfig {
+  provider: AiProviderType;
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  stream: boolean;
+  customSystemPrompt: string;
+}
+
 export interface ExplainRequestPayload {
   mode: ExplainMode;
   projectName: string;
+  aiConfig?: AiConfig;
   file?: {
     id: string;
     language: LanguageType;

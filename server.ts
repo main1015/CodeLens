@@ -21,13 +21,122 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+type AiProviderType = 'gemini' | 'ollama' | 'openai_compatible';
+
+interface SanitizedAiConfig {
+  provider: AiProviderType;
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  stream: boolean;
+  customSystemPrompt: string;
+}
+
+function sanitizeBaseUrl(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error('请填写有效的模型服务地址（例如 http://127.0.0.1:11434）。');
+  }
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('模型服务地址格式不正确，请输入包含 http:// 或 https:// 的完整地址。');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('仅支持 http:// 或 https:// 协议的模型服务地址。');
+  }
+  return trimmed;
+}
+
+function sanitizeAiConfig(raw: any): SanitizedAiConfig {
+  const provider: AiProviderType =
+    raw?.provider === 'ollama' || raw?.provider === 'openai_compatible' || raw?.provider === 'gemini'
+      ? raw.provider
+      : 'gemini';
+
+  const defaultModel =
+    provider === 'gemini'
+      ? 'gemini-helium'
+      : provider === 'ollama'
+      ? 'qwen2.5-coder:7b'
+      : 'local-model';
+
+  const defaultBaseUrl =
+    provider === 'ollama'
+      ? 'http://127.0.0.1:11434'
+      : provider === 'openai_compatible'
+      ? 'http://127.0.0.1:1234/v1'
+      : '';
+
+  const temperature =
+    typeof raw?.temperature === 'number' && Number.isFinite(raw.temperature)
+      ? Math.max(0, Math.min(1.5, raw.temperature))
+      : 0.2;
+
+  const maxTokens =
+    typeof raw?.maxTokens === 'number' && Number.isFinite(raw.maxTokens)
+      ? Math.max(128, Math.min(4096, Math.round(raw.maxTokens)))
+      : 1200;
+
+  return {
+    provider,
+    baseUrl: provider === 'gemini' ? '' : (typeof raw?.baseUrl === 'string' && raw.baseUrl.trim() ? raw.baseUrl.trim().replace(/\/+$/, '') : defaultBaseUrl),
+    model: typeof raw?.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 128) : defaultModel,
+    temperature,
+    maxTokens,
+    stream: typeof raw?.stream === 'boolean' ? raw.stream : true,
+    customSystemPrompt: typeof raw?.customSystemPrompt === 'string' ? raw.customSystemPrompt.trim().slice(0, 1500) : '',
+  };
+}
+
+function buildOpenAiEndpoint(baseUrl: string, suffix: '/models' | '/chat/completions'): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (suffix === '/chat/completions') {
+    if (clean.endsWith('/chat/completions')) return clean;
+    if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
+    return `${clean}/v1/chat/completions`;
+  }
+  const withoutChat = clean.replace(/\/chat\/completions$/, '');
+  if (withoutChat.endsWith('/models')) return withoutChat;
+  if (withoutChat.endsWith('/v1')) return `${withoutChat}/models`;
+  return `${withoutChat}/v1/models`;
+}
+
+function getLocalAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (process.env.LOCAL_AI_API_KEY) {
+    headers.Authorization = `Bearer ${process.env.LOCAL_AI_API_KEY}`;
+  }
+  return headers;
+}
+
+function explainLocalFetchError(err: unknown, targetUrl: string): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('abort') || msg.includes('timeout') || msg.includes('TimeoutError')) {
+    return `连接模型服务超时（${targetUrl}），请检查服务是否启动或网络是否可达。`;
+  }
+  if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed')) {
+    return `无法连接到本地模型服务（${targetUrl}）。请确认服务已启动（如 ollama serve 或开启 LM Studio Local Server），且端口正确。`;
+  }
+  return `调用模型服务失败：${msg}`;
+}
+
 function buildExplainPrompt(body: Record<string, any>): { system: string; prompt: string } {
-  const system = [
+  const baseSystem = [
     '你是一位资深的软件架构师与代码静态分析专家。',
     '请始终使用简体中文，以清晰、克制、工程化的语气回答，不要寒暄。',
     '输出使用简洁的 Markdown（### 小标题、无序列表、少量行内代码 `name`），严禁编造输入中不存在的文件名或函数名。',
     '结构尽量控制在 300~550 字以内，直击要点并给出可落地的重构建议。',
-  ].join('\n');
+  ];
+  const extraPrompt = typeof body?.aiConfig?.customSystemPrompt === 'string'
+    ? body.aiConfig.customSystemPrompt.trim().slice(0, 1500)
+    : '';
+  if (extraPrompt) {
+    baseSystem.push(`补充要求：\n${extraPrompt}`);
+  }
+  const system = baseSystem.join('\n');
 
   const mode = body.mode;
   const projectName = body.projectName || '当前项目';
@@ -131,10 +240,126 @@ ${(arch.circularGroups || []).map((g: string[]) => `  * ${g.join(' <-> ')}`).joi
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', hasGeminiKey: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({
+    status: 'ok',
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    hasLocalAiKey: Boolean(process.env.LOCAL_AI_API_KEY),
+  });
+});
+
+async function fetchLocalModels(provider: AiProviderType, rawBaseUrl: string): Promise<{ models: string[]; latencyMs: number; endpoint: string }> {
+  if (provider === 'gemini') {
+    return { models: ['gemini-helium'], latencyMs: 0, endpoint: 'server:gemini' };
+  }
+  const baseUrl = sanitizeBaseUrl(rawBaseUrl);
+  const endpoint =
+    provider === 'ollama'
+      ? `${baseUrl.replace(/\/api\/tags$/, '').replace(/\/v1$/, '')}/api/tags`
+      : buildOpenAiEndpoint(baseUrl, '/models');
+
+  const startedAt = Date.now();
+  const response = await fetch(endpoint, {
+    method: 'GET',
+    headers: getLocalAuthHeaders(),
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`模型服务返回 HTTP ${response.status}（${endpoint}）`);
+  }
+
+  const data = (await response.json()) as any;
+  const latencyMs = Date.now() - startedAt;
+
+  let models: string[] = [];
+  if (provider === 'ollama' && Array.isArray(data?.models)) {
+    models = data.models
+      .map((m: any) => (typeof m?.name === 'string' ? m.name : typeof m?.model === 'string' ? m.model : ''))
+      .filter(Boolean);
+  } else if (Array.isArray(data?.data)) {
+    models = data.data
+      .map((m: any) => (typeof m?.id === 'string' ? m.id : ''))
+      .filter(Boolean);
+  } else if (Array.isArray(data?.models)) {
+    models = data.models
+      .map((m: any) => (typeof m === 'string' ? m : typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
+      .filter(Boolean);
+  }
+
+  return { models: Array.from(new Set(models)), latencyMs, endpoint };
+}
+
+app.post('/api/ai/models', async (req, res) => {
+  const provider: AiProviderType =
+    req.body?.provider === 'ollama' || req.body?.provider === 'openai_compatible' || req.body?.provider === 'gemini'
+      ? req.body.provider
+      : 'gemini';
+
+  try {
+    const result = await fetchLocalModels(provider, req.body?.baseUrl || '');
+    res.json({
+      ok: true,
+      provider,
+      models: result.models,
+      latencyMs: result.latencyMs,
+      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    });
+  } catch (err) {
+    const endpoint = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
+    res.status(400).json({
+      ok: false,
+      message: explainLocalFetchError(err, endpoint),
+      models: [],
+    });
+  }
+});
+
+app.post('/api/ai/test', async (req, res) => {
+  const config = sanitizeAiConfig(req.body || {});
+  try {
+    if (config.provider === 'gemini') {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(400).json({
+          ok: false,
+          message: '服务端尚未检测到 GEMINI_API_KEY，请在 .env 或环境变量中配置后重启服务；也可切换为本地 Ollama / OpenAI 兼容模型。',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        latencyMs: 0,
+        modelsCount: 1,
+        sampleModel: config.model || 'gemini-helium',
+        message: '服务端已检测到 GEMINI_API_KEY，Gemini 默认分析通道就绪。',
+      });
+      return;
+    }
+
+    const result = await fetchLocalModels(config.provider, config.baseUrl);
+    const hasConfigured = result.models.includes(config.model);
+    res.json({
+      ok: true,
+      latencyMs: result.latencyMs,
+      modelsCount: result.models.length,
+      models: result.models,
+      sampleModel: result.models[0] || config.model,
+      message:
+        result.models.length === 0
+          ? `连接成功（${result.latencyMs}ms），但未返回模型列表，请确认已在本地服务中加载模型。`
+          : hasConfigured
+          ? `连接成功（${result.latencyMs}ms），已找到 ${result.models.length} 个模型，当前模型「${config.model}」可用。`
+          : `连接成功（${result.latencyMs}ms），找到 ${result.models.length} 个模型，但未匹配到「${config.model}」，可点击上方列表切换。`,
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      message: explainLocalFetchError(err, config.baseUrl),
+    });
+  }
 });
 
 app.post('/api/explain', async (req, res) => {
+  const config = sanitizeAiConfig(req.body?.aiConfig);
   const { system, prompt } = buildExplainPrompt(req.body || {});
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -142,32 +367,169 @@ app.post('/api/explain', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  const upstreamAbort = new AbortController();
+  req.on('close', () => {
+    if (!res.writableEnded) upstreamAbort.abort();
+  });
+
   const sendEvent = (data: Record<string, unknown>) => {
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    }
   };
 
+  sendEvent({ type: 'meta', provider: config.provider, model: config.model });
+
   try {
-    const ai = getGeminiClient();
-    const stream = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: prompt,
-      system_instruction: system,
-      generation_config: { thinking_level: 'low' },
-      stream: true,
-      store: false,
+    if (config.provider === 'gemini') {
+      const ai = getGeminiClient();
+      const stream = await ai.interactions.create({
+        model: config.model || 'gemini-helium',
+        input: prompt,
+        system_instruction: system,
+        generation_config: { thinking_level: 'low' },
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (upstreamAbort.signal.aborted) break;
+        if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
+          sendEvent({ type: 'delta', text: event.delta.text });
+        }
+      }
+      sendEvent({ type: 'done' });
+      return;
+    }
+
+    if (config.provider === 'ollama') {
+      const baseUrl = sanitizeBaseUrl(config.baseUrl).replace(/\/api\/chat$/, '').replace(/\/v1$/, '');
+      const endpoint = `${baseUrl}/api/chat`;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: getLocalAuthHeaders(),
+        body: JSON.stringify({
+          model: config.model,
+          stream: config.stream,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: prompt },
+          ],
+          options: {
+            temperature: config.temperature,
+            num_predict: config.maxTokens,
+          },
+        }),
+        signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(120000)]),
+      });
+
+      if (!response.ok || !response.body) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(`Ollama 返回 HTTP ${response.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`);
+      }
+
+      if (!config.stream) {
+        const json = (await response.json()) as any;
+        const text = json?.message?.content || '';
+        if (text) sendEvent({ type: 'delta', text });
+        sendEvent({ type: 'done' });
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line);
+            const text = parsed?.message?.content;
+            if (typeof text === 'string' && text) {
+              sendEvent({ type: 'delta', text });
+            }
+          } catch {
+            // skip malformed chunk
+          }
+        }
+      }
+      sendEvent({ type: 'done' });
+      return;
+    }
+
+    // OpenAI-compatible local / self-hosted endpoint
+    const baseUrl = sanitizeBaseUrl(config.baseUrl);
+    const endpoint = buildOpenAiEndpoint(baseUrl, '/chat/completions');
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: getLocalAuthHeaders(),
+      body: JSON.stringify({
+        model: config.model,
+        stream: config.stream,
+        temperature: config.temperature,
+        max_tokens: config.maxTokens,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(120000)]),
     });
 
-    for await (const event of stream) {
-      if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
-        sendEvent({ type: 'delta', text: event.delta.text });
+    if (!response.ok || !response.body) {
+      const errText = await response.text().catch(() => '');
+      throw new Error(`模型服务返回 HTTP ${response.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`);
+    }
+
+    if (!config.stream) {
+      const json = (await response.json()) as any;
+      const text = json?.choices?.[0]?.message?.content || '';
+      if (text) sendEvent({ type: 'delta', text });
+      sendEvent({ type: 'done' });
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n');
+      buffer = parts.pop() || '';
+      for (const rawLine of parts) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(payload);
+          const delta = parsed?.choices?.[0]?.delta?.content;
+          if (typeof delta === 'string' && delta) {
+            sendEvent({ type: 'delta', text: delta });
+          }
+        } catch {
+          // skip malformed SSE line
+        }
       }
     }
     sendEvent({ type: 'done' });
   } catch (err: unknown) {
+    if (upstreamAbort.signal.aborted) return;
     const message = err instanceof Error ? err.message : '调用 AI 分析服务失败，请稍后重试。';
-    const friendly = message.includes('GEMINI_API_KEY')
-      ? '服务端尚未配置 GEMINI_API_KEY，请在 Settings > Secrets 面板中添加后重试。'
-      : message;
+    const friendly =
+      config.provider === 'gemini' && message.includes('GEMINI_API_KEY')
+        ? '服务端尚未配置 GEMINI_API_KEY。可在 .env 中配置后重启服务，或前往「AI 模型配置」切换为本地 Ollama / OpenAI 兼容模型。'
+        : config.provider !== 'gemini'
+        ? explainLocalFetchError(err, config.baseUrl)
+        : message;
     sendEvent({ type: 'error', message: friendly });
   } finally {
     res.end();
