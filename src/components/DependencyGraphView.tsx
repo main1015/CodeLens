@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Hand, Maximize2, Move, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Crosshair, Download, Hand, Maximize2, Move, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import type { DependencyEdge, FileNode, LanguageType, ProjectSnapshot } from '../types/analysis';
 import { exportSvgElement } from '../utils/exportUtils';
 import { formatBytes, getComplexityColor, LANGUAGE_LABELS } from '../utils/metrics';
@@ -28,6 +28,7 @@ interface GraphColumn {
   fullTitle: string;
   subtitle: string;
   badge: string;
+  subCols: number;
   x: number;
   y: number;
   w: number;
@@ -47,17 +48,19 @@ interface GraphLayoutResult {
 }
 
 const BASE_CANVAS_W = 1200;
-const BASE_CANVAS_H = 760;
-const NODE_W = 160;
+const BASE_CANVAS_H = 680;
+const NODE_W = 164;
 const NODE_H = 54;
-const MIN_ZOOM = 0.35;
+const SUB_COL_GAP = 14;
+const ROW_STEP = 68;
+const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 3.0;
 const HEADER_H = 54;
 const PAD_X = 28;
 const PAD_TOP = 20;
-const PAD_BOTTOM = 22;
+const PAD_BOTTOM = 24;
 const COL_PAD_X = 16;
-const COL_GAP = 28;
+const COL_GAP = 32;
 
 const DIR_PALETTE = [
   { accent: '#2563eb', bg: '#f8fbff', headerBg: '#eff6ff', border: '#bfdbfe' },
@@ -78,7 +81,7 @@ const LAYER_PALETTE = [
 ];
 
 function clampZoom(z: number): number {
-  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(2))));
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(3))));
 }
 
 function truncateMiddle(text: string, maxChars: number): string {
@@ -87,6 +90,16 @@ function truncateMiddle(text: string, maxChars: number): string {
   const left = Math.ceil((maxChars - 1) * 0.45);
   const right = maxChars - 1 - left;
   return `${text.slice(0, left)}…${text.slice(text.length - right)}`;
+}
+
+function computeSubCols(count: number, mode: 'layered' | 'directory'): number {
+  if (mode === 'layered') {
+    if (count <= 10) return 1;
+    const targetRows = count > 80 ? 18 : count > 40 ? 14 : count > 20 ? 11 : 10;
+    return Math.min(5, Math.max(2, Math.ceil(count / targetRows)));
+  }
+  if (count <= 12) return 1;
+  return Math.min(3, Math.max(2, Math.ceil(count / 12)));
 }
 
 function computeFullLayout(
@@ -117,7 +130,10 @@ function computeFullLayout(
     const validIds = new Set(files.map((f) => f.id));
     const outMap = new Map<string, string[]>();
     const inCount = new Map<string, number>();
-    for (const f of files) { outMap.set(f.id, []); inCount.set(f.id, 0); }
+    for (const f of files) {
+      outMap.set(f.id, []);
+      inCount.set(f.id, 0);
+    }
     for (const e of edges) {
       if (validIds.has(e.source) && validIds.has(e.target) && e.source !== e.target) {
         outMap.get(e.source)!.push(e.target);
@@ -126,22 +142,42 @@ function computeFullLayout(
     }
 
     const layerMap = new Map<string, number>();
-    const queue: string[] = [];
-    for (const f of files) {
-      if ((inCount.get(f.id) || 0) === 0) { layerMap.set(f.id, 0); queue.push(f.id); }
-    }
-    if (queue.length === 0 && files.length > 0) { layerMap.set(files[0].id, 0); queue.push(files[0].id); }
-
-    let head = 0;
-    while (head < queue.length && head < files.length * 4) {
-      const cur = queue[head++];
-      const curLayer = layerMap.get(cur) || 0;
-      if (curLayer >= 6) continue;
-      for (const next of outMap.get(cur) || []) {
-        if (layerMap.get(next) === undefined) { layerMap.set(next, curLayer + 1); queue.push(next); }
+    const bfsFromSeeds = (seeds: string[]) => {
+      const queue = [...seeds];
+      let head = 0;
+      while (head < queue.length && head < files.length * 4) {
+        const cur = queue[head++];
+        const curLayer = layerMap.get(cur) || 0;
+        if (curLayer >= 6) continue;
+        for (const next of outMap.get(cur) || []) {
+          if (layerMap.get(next) === undefined) {
+            layerMap.set(next, curLayer + 1);
+            queue.push(next);
+          }
+        }
       }
+    };
+
+    const roots = files.filter((f) => (inCount.get(f.id) || 0) === 0).map((f) => f.id);
+    if (roots.length > 0) {
+      for (const r of roots) layerMap.set(r, 0);
+      bfsFromSeeds(roots);
     }
-    for (const f of files) if (!layerMap.has(f.id)) layerMap.set(f.id, 2);
+
+    // Spread cyclic or disconnected subgraphs across layers instead of dumping all into Layer 2
+    const unvisited = files
+      .filter((f) => !layerMap.has(f.id))
+      .sort(
+        (a, b) =>
+          (inCount.get(a.id) || 0) - (inCount.get(b.id) || 0) ||
+          (outMap.get(b.id)?.length || 0) - (outMap.get(a.id)?.length || 0)
+      );
+    for (const f of unvisited) {
+      if (layerMap.has(f.id)) continue;
+      const startLayer = roots.length === 0 ? 0 : 1;
+      layerMap.set(f.id, startLayer);
+      bfsFromSeeds([f.id]);
+    }
 
     const buckets = new Map<number, FileNode[]>();
     for (const f of files) {
@@ -152,7 +188,7 @@ function computeFullLayout(
     const layers = Array.from(buckets.keys()).sort((a, b) => a - b);
     const totalLayers = layers.length;
     grouped = layers.map((layerKey, colIdx) => {
-      let roleLabel = `中间层`;
+      let roleLabel = '中间层';
       if (totalLayers === 1) roleLabel = '单层模块';
       else if (colIdx === 0) roleLabel = '入口 / 顶层';
       else if (colIdx === totalLayers - 1) roleLabel = '底层 / 基础';
@@ -165,31 +201,56 @@ function computeFullLayout(
     });
   }
 
-  const colCount = grouped.length;
-  const maxRows = Math.max(1, ...grouped.map((g) => g.list.length));
-  const minColW = NODE_W + COL_PAD_X * 2;
-  const naturalColW = (BASE_CANVAS_W - PAD_X * 2 - COL_GAP * (colCount - 1)) / Math.max(1, colCount);
-  const colW = Math.max(minColW, Math.min(280, naturalColW));
-  const canvasW = Math.max(BASE_CANVAS_W, PAD_X * 2 + colCount * colW + COL_GAP * (colCount - 1));
-  const rowStep = 76;
-  const colInnerTop = HEADER_H + 18;
-  const colInnerBottom = 20;
-  const naturalBodyH = Math.max(
-    BASE_CANVAS_H - PAD_TOP - PAD_BOTTOM - HEADER_H - 36,
-    maxRows * rowStep + 10
-  );
-  const colH = HEADER_H + naturalBodyH + colInnerBottom;
-  const canvasH = Math.max(BASE_CANVAS_H, PAD_TOP + colH + PAD_BOTTOM);
+  // Compute sub-columns and individual column widths so small buckets stay compact
+  // and giant buckets (40–100+ files) wrap into clean matrices instead of 7,000px noodles.
+  const colMeta = grouped.map((g) => {
+    const subCols = computeSubCols(g.list.length, mode);
+    const rows = Math.ceil(g.list.length / subCols);
+    const minW = subCols * NODE_W + (subCols - 1) * SUB_COL_GAP + COL_PAD_X * 2;
+    return { subCols, rows, colW: minW };
+  });
 
-  const totalContentW = colCount * colW + COL_GAP * (colCount - 1);
+  const maxRows = Math.max(1, ...colMeta.map((m) => m.rows));
+  const rawTotalW =
+    PAD_X * 2 +
+    colMeta.reduce((sum, m) => sum + m.colW, 0) +
+    COL_GAP * Math.max(0, grouped.length - 1);
+
+  // Only gently widen single-sub-column buckets on small graphs
+  if (rawTotalW < BASE_CANVAS_W && colMeta.every((m) => m.subCols === 1)) {
+    const extra = Math.min(80, Math.floor((BASE_CANVAS_W - rawTotalW) / Math.max(1, grouped.length)));
+    if (extra > 0) {
+      colMeta.forEach((m) => {
+        m.colW = Math.min(276, m.colW + extra);
+      });
+    }
+  }
+
+  const colInnerTop = HEADER_H + 16;
+  const colInnerBottom = 18;
+  const isCompactGraph = maxRows <= 8 && grouped.length <= 8;
+  const bodyH = Math.max(
+    isCompactGraph ? 420 : 280,
+    maxRows * ROW_STEP - (ROW_STEP - NODE_H) + 24
+  );
+  const colH = colInnerTop + bodyH + colInnerBottom;
+
+  const totalContentW =
+    colMeta.reduce((sum, m) => sum + m.colW, 0) + COL_GAP * Math.max(0, grouped.length - 1);
+  const canvasW = Math.max(BASE_CANVAS_W, totalContentW + PAD_X * 2);
+  const canvasH = Math.max(BASE_CANVAS_H, PAD_TOP + colH + PAD_BOTTOM);
   const startX = (canvasW - totalContentW) / 2;
 
   const nodes: PositionedNode[] = [];
   const columns: GraphColumn[] = [];
+  let cursorX = startX;
 
   grouped.forEach((group, cIdx) => {
-    const colX = startX + cIdx * (colW + COL_GAP);
+    const { subCols, rows, colW } = colMeta[cIdx];
+    const colX = cursorX;
     const colY = PAD_TOP;
+    cursorX += colW + COL_GAP;
+
     const palette =
       mode === 'directory'
         ? DIR_PALETTE[cIdx % DIR_PALETTE.length]
@@ -205,9 +266,10 @@ function computeFullLayout(
       fullTitle: group.label,
       subtitle:
         mode === 'directory'
-          ? `${group.list.length} 文件 · ${totalLines} 行 · 复杂度 ${totalComplexity}`
-          : `${group.list.length} 文件 · 总复杂度 ${totalComplexity}`,
+          ? `${group.list.length} 文件 · ${totalLines} 行 · 复杂度 ${totalComplexity}${subCols > 1 ? ` · ${subCols}列` : ''}`
+          : `${group.list.length} 文件 · 总复杂度 ${totalComplexity}${subCols > 1 ? ` · ${subCols}列` : ''}`,
       badge: group.badge,
+      subCols,
       x: colX,
       y: colY,
       w: colW,
@@ -220,16 +282,24 @@ function computeFullLayout(
     });
 
     const usableH = colH - colInnerTop - colInnerBottom;
-    const listLen = group.list.length;
-    const effectiveStep = Math.max(68, Math.min(110, usableH / Math.max(1, listLen)));
+    const effectiveStep =
+      subCols === 1
+        ? Math.max(ROW_STEP, Math.min(104, usableH / Math.max(1, rows)))
+        : ROW_STEP;
+    const usedGridH = (rows - 1) * effectiveStep + NODE_H;
     const firstNodeY =
-      colY + colInnerTop + Math.max(0, (usableH - ((listLen - 1) * effectiveStep + NODE_H)) / 2);
+      colY + colInnerTop + (isCompactGraph ? Math.max(0, (usableH - usedGridH) / 2) : 6);
+    const innerGridW = subCols * NODE_W + (subCols - 1) * SUB_COL_GAP;
+    const firstNodeX = colX + (colW - innerGridW) / 2;
 
-    group.list.forEach((file, rIdx) => {
+    // Column-major fill so related files stay vertically grouped inside each sub-column
+    group.list.forEach((file, idx) => {
+      const sCol = Math.floor(idx / rows);
+      const sRow = idx % rows;
       nodes.push({
         file,
-        x: colX + (colW - NODE_W) / 2,
-        y: firstNodeY + rIdx * effectiveStep,
+        x: firstNodeX + sCol * (NODE_W + SUB_COL_GAP),
+        y: firstNodeY + sRow * effectiveStep,
         w: NODE_W,
         h: NODE_H,
         layer: cIdx,
@@ -250,7 +320,9 @@ export function computeGraphLayout(
 }
 
 export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds, onlyCircularDefault = false, onSelectFile }: DependencyGraphViewProps) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [viewportSize, setViewportSize] = useState({ w: 1200, h: 680 });
   const [layoutMode, setLayoutMode] = useState<'layered' | 'directory'>('layered');
   const [dragMode, setDragMode] = useState<'pan' | 'node'>('pan');
   const [query, setQuery] = useState('');
@@ -263,12 +335,17 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   const [panning, setPanning] = useState<{ startX: number; startY: number; origX: number; origY: number; moved: boolean } | null>(null);
   const dragMovedRef = useRef(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [hoveredColId, setHoveredColId] = useState<string | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const hasMeasuredRef = useRef(false);
+  const hasFittedKeyRef = useRef<string>('');
 
   const zoomRef = useRef(zoom);
   const panRef = useRef(pan);
+  const viewportRefSize = useRef(viewportSize);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => { panRef.current = pan; }, [pan]);
+  useEffect(() => { viewportRefSize.current = viewportSize; }, [viewportSize]);
 
   useEffect(() => { setOnlyCircular(onlyCircularDefault); }, [onlyCircularDefault]);
 
@@ -282,6 +359,29 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
     });
   }, [snapshot.files, snapshot.circularGroups, langFilter, onlyCircular]);
 
+  const hasVisibleNodes = filteredFiles.length > 0;
+
+  // Measure actual pixel viewport so 1 SVG unit === 1 CSS pixel (true 100% readable scale)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 40 && rect.height > 40) {
+        const next = { w: Math.round(rect.width), h: Math.round(rect.height) };
+        viewportRefSize.current = next;
+        hasMeasuredRef.current = true;
+        setViewportSize((prev) =>
+          Math.abs(prev.w - next.w) > 1 || Math.abs(prev.h - next.h) > 1 ? next : prev
+        );
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasVisibleNodes]);
+
   const visibleIds = useMemo(() => new Set(filteredFiles.map((f) => f.id)), [filteredFiles]);
   const filteredEdges = useMemo(
     () => snapshot.edges.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target) && (!onlyCircular || e.isCircular)),
@@ -291,12 +391,39 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   const layout = useMemo(() => computeFullLayout(filteredFiles, filteredEdges, layoutMode), [filteredFiles, filteredEdges, layoutMode]);
   const { nodes: basePositions, columns, canvasW, canvasH } = layout;
 
-  const canvasSizeRef = useRef({ w: canvasW, h: canvasH });
-  useEffect(() => {
-    canvasSizeRef.current = { w: canvasW, h: canvasH };
-  }, [canvasW, canvasH]);
+  const fitBounds = useCallback(
+    (bx: number, by: number, bw: number, bh: number, options?: { padding?: number; maxZoom?: number; alignTop?: boolean }) => {
+      const { w: vw, h: vh } = viewportRefSize.current;
+      const pad = options?.padding ?? 24;
+      const maxZ = options?.maxZoom ?? 1.0;
+      const scaleX = (vw - pad * 2) / Math.max(1, bw);
+      const scaleY = (vh - pad * 2) / Math.max(1, bh);
+      const nextZoom = clampZoom(Math.min(scaleX, scaleY, maxZ));
+      const panX = (vw - bw * nextZoom) / 2 - bx * nextZoom;
+      const panY = options?.alignTop
+        ? pad - by * nextZoom
+        : (vh - bh * nextZoom) / 2 - by * nextZoom;
+      setZoom(nextZoom);
+      setPan({ x: panX, y: panY });
+    },
+    []
+  );
 
-  // Smooth cursor-centered wheel zoom (non-passive)
+  const fitAll = useCallback(() => {
+    fitBounds(0, 0, canvasW, canvasH, { padding: 20, maxZoom: 1.05 });
+  }, [canvasW, canvasH, fitBounds]);
+
+  // Fit graph automatically when dataset, filter, or layout mode changes (after viewport measurement)
+  useEffect(() => {
+    if (filteredFiles.length === 0 || !hasMeasuredRef.current) return;
+    const key = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${filteredFiles.length}`;
+    if (hasFittedKeyRef.current !== key) {
+      hasFittedKeyRef.current = key;
+      fitAll();
+    }
+  }, [snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, filteredFiles.length, viewportSize, fitAll]);
+
+  // Smooth cursor-centered wheel zoom (non-passive, exact CSS pixel space)
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -304,12 +431,11 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
       e.preventDefault();
       const rect = svg.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
-      const { w, h } = canvasSizeRef.current;
-      const sx = ((e.clientX - rect.left) / rect.width) * w;
-      const sy = ((e.clientY - rect.top) / rect.height) * h;
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
       const curZoom = zoomRef.current;
       const curPan = panRef.current;
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
       const nextZoom = clampZoom(curZoom * factor);
       const wx = (sx - curPan.x) / curZoom;
       const wy = (sy - curPan.y) / curZoom;
@@ -318,16 +444,44 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
     };
     svg.addEventListener('wheel', handleWheel, { passive: false });
     return () => svg.removeEventListener('wheel', handleWheel);
-  }, [snapshot.files.length, langFilter, onlyCircular]);
+  }, [filteredFiles.length]);
 
   const zoomByCenter = (factor: number) => {
     const nextZoom = clampZoom(zoom * factor);
-    const cx = canvasW / 2;
-    const cy = canvasH / 2;
+    const cx = viewportSize.w / 2;
+    const cy = viewportSize.h / 2;
     const wx = (cx - pan.x) / zoom;
     const wy = (cy - pan.y) / zoom;
     setZoom(nextZoom);
     setPan({ x: cx - wx * nextZoom, y: cy - wy * nextZoom });
+  };
+
+  const setExactReadableZoom = () => {
+    const targetZoom = 1.0;
+    const focusNode = selectedFileId ? nodeMap.get(selectedFileId) : null;
+    if (focusNode) {
+      setZoom(targetZoom);
+      setPan({
+        x: viewportSize.w / 2 - (focusNode.x + focusNode.w / 2) * targetZoom,
+        y: viewportSize.h / 2 - (focusNode.y + focusNode.h / 2) * targetZoom,
+      });
+      return;
+    }
+    const cx = viewportSize.w / 2;
+    const cy = viewportSize.h / 2;
+    const wx = (cx - pan.x) / zoom;
+    const wy = (cy - pan.y) / zoom;
+    setZoom(targetZoom);
+    setPan({ x: cx - wx * targetZoom, y: cy - wy * targetZoom });
+  };
+
+  const focusColumn = (col: GraphColumn) => {
+    const readableZoom = clampZoom(Math.min((viewportSize.w - 48) / Math.max(1, col.w), 1.05));
+    const finalZoom = Math.max(readableZoom, 0.85);
+    const panX = (viewportSize.w - col.w * finalZoom) / 2 - col.x * finalZoom;
+    const panY = 24 - col.y * finalZoom;
+    setZoom(finalZoom);
+    setPan({ x: panX, y: panY });
   };
 
   const nodeMap = useMemo(() => {
@@ -339,9 +493,22 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
     return map;
   }, [basePositions, dragOverrides]);
 
+  const focusSelectedNode = () => {
+    if (!selectedFileId) return;
+    const pos = nodeMap.get(selectedFileId);
+    if (!pos) return;
+    const nextZoom = Math.max(zoom, 1.0);
+    setZoom(nextZoom);
+    setPan({
+      x: viewportSize.w / 2 - (pos.x + pos.w / 2) * nextZoom,
+      y: viewportSize.h / 2 - (pos.y + pos.h / 2) * nextZoom,
+    });
+  };
+
   const activeFocusId = hoveredId || selectedFileId;
-  const activeColId = activeFocusId ? nodeMap.get(activeFocusId)?.colId || null : null;
+  const activeColId = hoveredColId || (activeFocusId ? nodeMap.get(activeFocusId)?.colId || null : null);
   const searchLower = query.trim().toLowerCase();
+  const isDenseGraph = filteredEdges.length > 80;
   const relatedSet = useMemo(() => {
     const set = new Set<string>();
     if (!activeFocusId) return set;
@@ -354,18 +521,17 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   }, [activeFocusId, filteredEdges]);
 
   const handleExportSvg = () => {
-    if (exportSvgElement(svgRef.current, `${snapshot.projectName}-dependencies.svg`)) {
+    if (
+      exportSvgElement(svgRef.current, `${snapshot.projectName}-dependencies.svg`, {
+        viewBox: `0 0 ${canvasW} ${canvasH}`,
+        width: canvasW,
+        height: canvasH,
+        resetWorldTransform: true,
+      })
+    ) {
       setExportNotice('已导出 SVG 矢量图');
       window.setTimeout(() => setExportNotice(null), 2200);
     }
-  };
-
-  const getSvgScale = () => {
-    const rect = svgRef.current?.getBoundingClientRect();
-    return {
-      x: rect && rect.width ? canvasW / rect.width : 1,
-      y: rect && rect.height ? canvasH / rect.height : 1,
-    };
   };
 
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -389,12 +555,11 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
         dragMovedRef.current = true;
         setDraggingNode((prev) => (prev ? { ...prev, moved: true } : null));
       }
-      const scale = getSvgScale();
       setDragOverrides((prev) => ({
         ...prev,
         [draggingNode.id]: {
-          x: draggingNode.origX + (dxPx * scale.x) / zoom,
-          y: draggingNode.origY + (dyPx * scale.y) / zoom,
+          x: draggingNode.origX + dxPx / zoom,
+          y: draggingNode.origY + dyPx / zoom,
         },
       }));
       return;
@@ -407,23 +572,98 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
         dragMovedRef.current = true;
         setPanning((prev) => (prev ? { ...prev, moved: true } : null));
       }
-      const scale = getSvgScale();
       setPan({
-        x: panning.origX + dxPx * scale.x,
-        y: panning.origY + dyPx * scale.y,
+        x: panning.origX + dxPx,
+        y: panning.origY + dyPx,
       });
     }
   };
 
   const availableLangs = (Object.keys(snapshot.summary.languageCounts) as LanguageType[]).filter((l) => snapshot.summary.languageCounts[l] > 0);
+  const canFocusSelected = Boolean(selectedFileId && nodeMap.has(selectedFileId));
+
+  // Partition edges so highlighted & circular edges always paint above background edges
+  const { backgroundEdges, highlightedEdges } = useMemo(() => {
+    const bg: DependencyEdge[] = [];
+    const hi: DependencyEdge[] = [];
+    for (const edge of filteredEdges) {
+      const isDown = activeFocusId === edge.source;
+      const isUp = activeFocusId === edge.target;
+      if (isDown || isUp || edge.isCircular) hi.push(edge);
+      else bg.push(edge);
+    }
+    return { backgroundEdges: bg, highlightedEdges: hi };
+  }, [filteredEdges, activeFocusId]);
+
+  const renderEdge = (edge: DependencyEdge) => {
+    const src = nodeMap.get(edge.source);
+    const tgt = nodeMap.get(edge.target);
+    if (!src || !tgt) return null;
+    const isDown = activeFocusId === edge.source;
+    const isUp = activeFocusId === edge.target;
+    const isHighlighted = isDown || isUp;
+    const dimmed = Boolean(activeFocusId) && !isHighlighted;
+    const sameSubCol = Math.abs(src.x - tgt.x) < 12;
+    const y1 = src.y + src.h / 2;
+    const y2 = tgt.y + tgt.h / 2;
+
+    let pathD: string;
+    if (sameSubCol) {
+      const bulge = Math.min(42, 16 + Math.abs(y2 - y1) * 0.08);
+      pathD = `M ${src.x + src.w} ${y1} C ${src.x + src.w + bulge} ${y1}, ${tgt.x + tgt.w + bulge} ${y2}, ${tgt.x + tgt.w} ${y2}`;
+    } else {
+      const x1 = src.x + (src.x <= tgt.x ? src.w : 0);
+      const x2 = tgt.x + (src.x <= tgt.x ? 0 : tgt.w);
+      const dx = Math.abs(x2 - x1);
+      const cp = Math.min(180, dx * 0.45);
+      pathD = `M ${x1} ${y1} C ${src.x <= tgt.x ? x1 + cp : x1 - cp} ${y1}, ${src.x <= tgt.x ? x2 - cp : x2 + cp} ${y2}, ${x2} ${y2}`;
+    }
+
+    let stroke = '#cbd5e1';
+    let marker = 'url(#arrow-normal)';
+    let width = isDenseGraph ? 1.0 : 1.35;
+    let opacity = isDenseGraph ? 0.28 : 0.72;
+
+    if (edge.isCircular) {
+      stroke = '#dc2626';
+      marker = 'url(#arrow-cycle)';
+      width = isHighlighted ? 2.4 : 1.85;
+      opacity = dimmed ? 0.14 : 0.92;
+    } else if (isDown) {
+      stroke = '#2563eb';
+      marker = 'url(#arrow-down)';
+      width = 2.2;
+      opacity = 0.96;
+    } else if (isUp) {
+      stroke = '#059669';
+      marker = 'url(#arrow-up)';
+      width = 2.2;
+      opacity = 0.96;
+    } else if (dimmed) {
+      opacity = isDenseGraph ? 0.06 : 0.15;
+    }
+
+    return (
+      <path
+        key={edge.id}
+        d={pathD}
+        fill="none"
+        stroke={stroke}
+        strokeWidth={width}
+        strokeDasharray={edge.isCircular ? '5 3' : undefined}
+        opacity={opacity}
+        markerEnd={dimmed && isDenseGraph ? undefined : marker}
+      />
+    );
+  };
 
   return (
     <div className="flex h-full min-h-[520px] flex-col gap-3 lg:min-h-0">
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center rounded-md bg-slate-100 p-0.5">
-            <button onClick={() => { setLayoutMode('layered'); setDragOverrides({}); setPan({ x: 0, y: 0 }); setZoom(1); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'layered' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>分层视图</button>
-            <button onClick={() => { setLayoutMode('directory'); setDragOverrides({}); setPan({ x: 0, y: 0 }); setZoom(1); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'directory' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>目录分列</button>
+            <button onClick={() => { setLayoutMode('layered'); setDragOverrides({}); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'layered' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>分层视图</button>
+            <button onClick={() => { setLayoutMode('directory'); setDragOverrides({}); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'directory' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>目录分列</button>
           </div>
 
           <div className="flex items-center rounded-md bg-slate-100 p-0.5">
@@ -447,7 +687,7 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
 
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索高亮节点..." className="w-40 rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none" />
+            <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索高亮节点..." className="w-36 rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none sm:w-40" />
           </div>
           <select value={langFilter} onChange={(e) => setLangFilter(e.target.value as 'all' | LanguageType)} className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-blue-500 focus:outline-none">
             <option value="all">全部语言</option>
@@ -456,12 +696,23 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
           <button onClick={() => setOnlyCircular((v) => !v)} className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${onlyCircular ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}>仅循环依赖 ({snapshot.circularGroups.length})</button>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button onClick={() => zoomByCenter(1 / 1.2)} title="缩小" aria-label="缩小关系图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><ZoomOut className="h-3.5 w-3.5" /></button>
-          <span className="w-11 text-center font-mono text-[11px] text-slate-600 tabular-nums">{Math.round(zoom * 100)}%</span>
-          <button onClick={() => zoomByCenter(1.2)} title="放大" aria-label="放大关系图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><ZoomIn className="h-3.5 w-3.5" /></button>
-          <button onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); setDragOverrides({}); }} title="重置布局与缩放" aria-label="重置视图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><RotateCcw className="h-3.5 w-3.5" /></button>
-          <button onClick={handleExportSvg} className="ml-1 inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap"><Download className="h-3.5 w-3.5" />{exportNotice || '导出 SVG'}</button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button onClick={() => zoomByCenter(1 / 1.25)} title="缩小" aria-label="缩小关系图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><ZoomOut className="h-3.5 w-3.5" /></button>
+          <button
+            onClick={setExactReadableZoom}
+            title="点击切换到 100% 原始清晰尺寸"
+            className="w-12 rounded-md border border-transparent py-1 text-center font-mono text-[11px] font-medium text-slate-700 tabular-nums hover:border-slate-200 hover:bg-slate-50"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button onClick={() => zoomByCenter(1.25)} title="放大（最大 300% 原始清晰尺寸）" aria-label="放大关系图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><ZoomIn className="h-3.5 w-3.5" /></button>
+          <button onClick={setExactReadableZoom} title="切换 1:1 原始尺寸（清晰阅读文字）" className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap">1:1</button>
+          <button onClick={fitAll} title="缩放以适应全部节点" className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"><Maximize2 className="h-3 w-3" />适应</button>
+          {canFocusSelected && (
+            <button onClick={focusSelectedNode} title="聚焦并放大当前选中节点" className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"><Crosshair className="h-3 w-3" />定位</button>
+          )}
+          <button onClick={() => { setDragOverrides({}); fitAll(); }} title="重置布局与视角" aria-label="重置视图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><RotateCcw className="h-3.5 w-3.5" /></button>
+          <button onClick={handleExportSvg} className="ml-0.5 inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap"><Download className="h-3.5 w-3.5" />{exportNotice || '导出 SVG'}</button>
         </div>
       </div>
 
@@ -473,11 +724,10 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
             {onlyCircular && <button onClick={() => setOnlyCircular(false)} className="mt-3 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">显示全部文件</button>}
           </div>
         ) : (
-          <div className="relative flex-1 overflow-hidden">
+          <div ref={viewportRef} className="relative flex-1 overflow-hidden">
             <svg
               ref={svgRef}
-              viewBox={`0 0 ${canvasW} ${canvasH}`}
-              preserveAspectRatio="xMidYMid meet"
+              viewBox={`0 0 ${viewportSize.w} ${viewportSize.h}`}
               className="h-full w-full cursor-grab select-none bg-[#fbfdff] active:cursor-grabbing"
               onPointerDown={handleSvgPointerDown}
               onPointerMove={handleSvgPointerMove}
@@ -491,12 +741,13 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                 <marker id="arrow-up" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669" /></marker>
                 <marker id="arrow-cycle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#dc2626" /></marker>
               </defs>
-              <rect width={canvasW} height={canvasH} fill="url(#codelens-grid)" />
-              <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+              <rect data-graph-bg="true" width={viewportSize.w} height={viewportSize.h} fill="url(#codelens-grid)" />
+              <g data-graph-world="true" transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
                 {/* Directory Swimlanes or Architectural Layer Bands */}
                 {columns.map((col, idx) => {
                   const isColActive = activeColId === col.id;
                   const nextCol = columns[idx + 1];
+                  const borderW = zoom < 0.35 ? (isColActive ? 3 : 2) : isColActive ? 1.8 : 1.1;
                   return (
                     <g key={col.id}>
                       {/* Column / Layer Container */}
@@ -508,115 +759,119 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                         rx={10}
                         fill={col.bg}
                         stroke={isColActive ? col.accent : col.border}
-                        strokeWidth={isColActive ? 1.8 : 1.1}
+                        strokeWidth={borderW}
                         strokeDasharray={layoutMode === 'layered' ? '5 4' : undefined}
                         opacity={isColActive ? 1 : 0.96}
                       />
 
-                      {/* Header Background */}
-                      <rect
-                        x={col.x}
-                        y={col.y}
-                        width={col.w}
-                        height={HEADER_H}
-                        rx={10}
-                        fill={col.headerBg}
-                        stroke={isColActive ? col.accent : col.border}
-                        strokeWidth={isColActive ? 1.6 : 1}
-                      />
-                      {/* Square off bottom corners of header */}
-                      <rect
-                        x={col.x + 1}
-                        y={col.y + HEADER_H - 10}
-                        width={col.w - 2}
-                        height={10}
-                        fill={col.headerBg}
-                      />
-                      {/* Top Accent Stripe */}
-                      <rect
-                        x={col.x + 10}
-                        y={col.y}
-                        width={col.w - 20}
-                        height={3}
-                        rx={1.5}
-                        fill={col.accent}
-                      />
-                      {/* Header Bottom Divider */}
-                      <line
-                        x1={col.x}
-                        y1={col.y + HEADER_H}
-                        x2={col.x + col.w}
-                        y2={col.y + HEADER_H}
-                        stroke={isColActive ? col.accent : col.border}
-                        strokeWidth={1}
-                      />
-
-                      {layoutMode === 'directory' ? (
-                        <>
-                          <title>{col.fullTitle}</title>
-                          {/* Folder Glyph */}
-                          <path
-                            d={`M ${col.x + 12} ${col.y + 15} h 5 l 1.5 2 h 5.5 a 1 1 0 0 1 1 1 v 6 a 1 1 0 0 1 -1 1 h -12 a 1 1 0 0 1 -1 -1 v -8 a 1 1 0 0 1 1 -1 z`}
-                            fill={col.accent}
-                            opacity={0.85}
-                          />
-                          <text
-                            x={col.x + 30}
-                            y={col.y + 24}
-                            fontSize="11.5"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, monospace"
-                            fill="#0f172a"
-                          >
-                            {col.title}
-                          </text>
-                        </>
-                      ) : (
-                        <>
-                          <title>{`${col.badge} · ${col.fullTitle}`}</title>
-                          {/* Layer Badge Pill */}
-                          <rect
-                            x={col.x + 12}
-                            y={col.y + 11}
-                            width={28}
-                            height={18}
-                            rx={4}
-                            fill={col.accent}
-                          />
-                          <text
-                            x={col.x + 26}
-                            y={col.y + 23.5}
-                            textAnchor="middle"
-                            fontSize="10"
-                            fontWeight="700"
-                            fontFamily="JetBrains Mono, monospace"
-                            fill="#ffffff"
-                          >
-                            {col.badge}
-                          </text>
-                          <text
-                            x={col.x + 48}
-                            y={col.y + 24}
-                            fontSize="12"
-                            fontWeight="700"
-                            fontFamily="DM Sans, sans-serif"
-                            fill="#0f172a"
-                          >
-                            {col.title}
-                          </text>
-                        </>
-                      )}
-
-                      {/* Stats Subtitle */}
-                      <text
-                        x={col.x + 12}
-                        y={col.y + 42}
-                        fontSize="10"
-                        fontFamily="DM Sans, sans-serif"
-                        fill="#475569"
+                      {/* Clickable Header: Click to zoom cleanly into this layer/directory */}
+                      <g
+                        className="cursor-pointer"
+                        onMouseEnter={() => setHoveredColId(col.id)}
+                        onMouseLeave={() => setHoveredColId(null)}
+                        onClick={(e) => {
+                          if (dragMovedRef.current) return;
+                          e.stopPropagation();
+                          focusColumn(col);
+                        }}
                       >
-                        {col.subtitle}
-                      </text>
+                        <title>{`${layoutMode === 'layered' ? `${col.badge} · ` : ''}${col.fullTitle}（点击放大定位到该列）`}</title>
+                        <rect
+                          x={col.x}
+                          y={col.y}
+                          width={col.w}
+                          height={HEADER_H}
+                          rx={10}
+                          fill={col.headerBg}
+                          stroke={isColActive ? col.accent : col.border}
+                          strokeWidth={isColActive ? 1.6 : 1}
+                        />
+                        <rect
+                          x={col.x + 1}
+                          y={col.y + HEADER_H - 10}
+                          width={col.w - 2}
+                          height={10}
+                          fill={col.headerBg}
+                        />
+                        <rect
+                          x={col.x + 10}
+                          y={col.y}
+                          width={col.w - 20}
+                          height={3}
+                          rx={1.5}
+                          fill={col.accent}
+                        />
+                        <line
+                          x1={col.x}
+                          y1={col.y + HEADER_H}
+                          x2={col.x + col.w}
+                          y2={col.y + HEADER_H}
+                          stroke={isColActive ? col.accent : col.border}
+                          strokeWidth={1}
+                        />
+
+                        {layoutMode === 'directory' ? (
+                          <>
+                            <path
+                              d={`M ${col.x + 12} ${col.y + 15} h 5 l 1.5 2 h 5.5 a 1 1 0 0 1 1 1 v 6 a 1 1 0 0 1 -1 1 h -12 a 1 1 0 0 1 -1 -1 v -8 a 1 1 0 0 1 1 -1 z`}
+                              fill={col.accent}
+                              opacity={0.85}
+                            />
+                            <text
+                              x={col.x + 30}
+                              y={col.y + 24}
+                              fontSize="11.5"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                              fill="#0f172a"
+                            >
+                              {col.title}
+                            </text>
+                          </>
+                        ) : (
+                          <>
+                            <rect
+                              x={col.x + 12}
+                              y={col.y + 11}
+                              width={28}
+                              height={18}
+                              rx={4}
+                              fill={col.accent}
+                            />
+                            <text
+                              x={col.x + 26}
+                              y={col.y + 23.5}
+                              textAnchor="middle"
+                              fontSize="10"
+                              fontWeight="700"
+                              fontFamily="JetBrains Mono, monospace"
+                              fill="#ffffff"
+                            >
+                              {col.badge}
+                            </text>
+                            <text
+                              x={col.x + 48}
+                              y={col.y + 24}
+                              fontSize="12"
+                              fontWeight="700"
+                              fontFamily="DM Sans, sans-serif"
+                              fill="#0f172a"
+                            >
+                              {col.title}
+                            </text>
+                          </>
+                        )}
+
+                        <text
+                          x={col.x + 12}
+                          y={col.y + 42}
+                          fontSize="10"
+                          fontFamily="DM Sans, sans-serif"
+                          fill="#475569"
+                        >
+                          {col.subtitle}
+                        </text>
+                      </g>
 
                       {/* Flow Chevron between Layers */}
                       {layoutMode === 'layered' && nextCol && (
@@ -636,25 +891,9 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                   );
                 })}
 
-                {filteredEdges.map((edge) => {
-                  const src = nodeMap.get(edge.source);
-                  const tgt = nodeMap.get(edge.target);
-                  if (!src || !tgt) return null;
-                  const isDown = activeFocusId === edge.source;
-                  const isUp = activeFocusId === edge.target;
-                  const isHighlighted = isDown || isUp;
-                  const dimmed = Boolean(activeFocusId) && !isHighlighted;
-                  const x1 = src.x + (src.x <= tgt.x ? src.w : 0), y1 = src.y + src.h / 2;
-                  const x2 = tgt.x + (src.x <= tgt.x ? 0 : tgt.w), y2 = tgt.y + tgt.h / 2;
-                  const pathD = Math.abs(src.x - tgt.x) < 12
-                    ? `M ${src.x + src.w} ${y1} C ${src.x + src.w + 56} ${y1}, ${tgt.x + tgt.w + 56} ${y2}, ${tgt.x + tgt.w} ${y2}`
-                    : `M ${x1} ${y1} C ${src.x <= tgt.x ? x1 + Math.abs(x2 - x1) * 0.45 : x1 - Math.abs(x2 - x1) * 0.45} ${y1}, ${src.x <= tgt.x ? x2 - Math.abs(x2 - x1) * 0.45 : x2 + Math.abs(x2 - x1) * 0.45} ${y2}, ${x2} ${y2}`;
-                  let stroke = '#cbd5e1', marker = 'url(#arrow-normal)', width = 1.4;
-                  if (edge.isCircular) { stroke = '#dc2626'; marker = 'url(#arrow-cycle)'; width = isHighlighted ? 2.4 : 1.9; }
-                  else if (isDown) { stroke = '#2563eb'; marker = 'url(#arrow-down)'; width = 2.2; }
-                  else if (isUp) { stroke = '#059669'; marker = 'url(#arrow-up)'; width = 2.2; }
-                  return <path key={edge.id} d={pathD} fill="none" stroke={stroke} strokeWidth={width} strokeDasharray={edge.isCircular ? '5 3' : undefined} opacity={dimmed ? 0.16 : edge.isCircular ? 0.92 : 0.78} markerEnd={marker} />;
-                })}
+                {backgroundEdges.map(renderEdge)}
+                {highlightedEdges.map(renderEdge)}
+
                 {Array.from(nodeMap.values()).map((pos) => {
                   const { file } = pos;
                   const isSelected = selectedFileId === file.id;
@@ -665,7 +904,7 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                     <g
                       key={file.id}
                       transform={`translate(${pos.x}, ${pos.y})`}
-                      opacity={dimmed ? 0.25 : 1}
+                      opacity={dimmed ? 0.24 : 1}
                       className={dragMode === 'node' ? 'cursor-move' : 'cursor-grab active:cursor-grabbing'}
                       onMouseEnter={() => setHoveredId(file.id)}
                       onMouseLeave={() => setHoveredId(null)}
@@ -681,10 +920,11 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                         onSelectFile(file.id);
                       }}
                     >
+                      <title>{file.id}</title>
                       <rect width={pos.w} height={pos.h} rx={7} fill={isSelected ? '#eff6ff' : '#ffffff'} stroke={isSelected ? '#2563eb' : isRecent ? '#f59e0b' : isMatched ? '#2563eb' : '#cbd5e1'} strokeWidth={isSelected || isRecent || isMatched ? 2 : 1} />
                       <rect x={8} y={6} width={18} height={3} rx={1.5} fill={getComplexityColor(file.complexity)} />
                       <text x={pos.w - 8} y={12} textAnchor="end" fontSize="9.5" fontFamily="JetBrains Mono, monospace" fill="#64748b">{file.language.toUpperCase()}</text>
-                      <text x={8} y={28} fontSize="11.5" fontWeight="600" fontFamily="JetBrains Mono, monospace" fill="#0f172a">{file.name.length > 18 ? `${file.name.slice(0, 17)}…` : file.name}</text>
+                      <text x={8} y={28} fontSize="11.5" fontWeight="600" fontFamily="JetBrains Mono, monospace" fill="#0f172a">{file.name.length > 19 ? `${file.name.slice(0, 18)}…` : file.name}</text>
                       <text x={8} y={44} fontSize="9.5" fontFamily="DM Sans, sans-serif" fill="#64748b">{formatBytes(file.sizeBytes)} · {file.functions.length} 函数 · 复杂度 {file.complexity}</text>
                     </g>
                   );
@@ -700,8 +940,10 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
             <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-red-600" />循环依赖环路</span>
           </div>
           <span className="text-slate-400">
-            {dragMode === 'pan'
-              ? '当前：拖拽任意位置平移展示窗口 · 滚轮缩放 · 点击节点查看详情'
+            {zoom < 0.65
+              ? `总览 ${Math.round(zoom * 100)}%（1:1 为原始清晰字号）· 点击任意列头或「1:1」直接放大阅读`
+              : dragMode === 'pan'
+              ? '当前：拖拽任意位置平移窗口 · 滚轮缩放 · 点击列头定位该列 · 点击节点查看详情'
               : '当前：拖拽节点调整位置 · 拖拽空白处平移窗口 · 滚轮缩放'}
           </span>
         </div>

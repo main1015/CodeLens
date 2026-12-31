@@ -19,6 +19,8 @@ export function ExportReportModal({ open, snapshot, onClose }: ExportReportModal
   const topHotspots = [...files].sort((a, b) => b.complexity - a.complexity).slice(0, 12);
   const langEntries = (Object.keys(summary.languageCounts) as LanguageType[]).filter((l) => summary.languageCounts[l] > 0).map((lang) => ({ lang, count: summary.languageCounts[lang] }));
   const graphNodes = computeGraphLayout(files, edges, 'layered');
+  const graphMaxX = Math.max(1120, ...graphNodes.map((n) => n.x + n.w + 28));
+  const graphMaxY = Math.max(660, ...graphNodes.map((n) => n.y + n.h + 28));
   const nodePosMap = new Map(graphNodes.map((p) => [p.file.id, p]));
   const treemapRects = computeTreemap(files.map((f) => ({ id: f.id, label: f.name, value: Math.max(1, f.sizeBytes), data: f })), 4, 4, 792, 252);
 
@@ -68,7 +70,7 @@ export function ExportReportModal({ open, snapshot, onClose }: ExportReportModal
           <div className="space-y-2 print-break-inside-avoid">
             <h3 className="text-sm font-semibold text-slate-900">1. 模块依赖关系拓扑图（矢量）</h3>
             <div className="overflow-hidden rounded-md border border-slate-200 bg-white p-2">
-              <svg viewBox="0 0 1120 660" className="w-full" style={{ maxHeight: 310 }}>
+              <svg viewBox={`0 0 ${graphMaxX} ${graphMaxY}`} className="w-full" style={{ maxHeight: 310 }}>
                 {edges.map((e) => {
                   const s = nodePosMap.get(e.source), t = nodePosMap.get(e.target);
                   if (!s || !t) return null;

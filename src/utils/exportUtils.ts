@@ -1,10 +1,41 @@
 import type { ProjectSnapshot } from '../types/analysis';
 
-export function exportSvgElement(svgEl: SVGSVGElement | null, filename: string): boolean {
+export interface ExportSvgOptions {
+  viewBox?: string;
+  width?: number;
+  height?: number;
+  resetWorldTransform?: boolean;
+}
+
+export function exportSvgElement(
+  svgEl: SVGSVGElement | null,
+  filename: string,
+  options?: ExportSvgOptions
+): boolean {
   if (!svgEl) return false;
   const clone = svgEl.cloneNode(true) as SVGSVGElement;
   if (!clone.getAttribute('xmlns')) {
     clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  }
+  if (options?.viewBox) {
+    clone.setAttribute('viewBox', options.viewBox);
+  }
+  if (options?.width) {
+    clone.setAttribute('width', String(options.width));
+  }
+  if (options?.height) {
+    clone.setAttribute('height', String(options.height));
+  }
+  if (options?.resetWorldTransform) {
+    const world = clone.querySelector('[data-graph-world="true"]');
+    if (world) {
+      world.setAttribute('transform', 'translate(0, 0) scale(1)');
+    }
+    const bg = clone.querySelector('[data-graph-bg="true"]');
+    if (bg && options.width && options.height) {
+      bg.setAttribute('width', String(options.width));
+      bg.setAttribute('height', String(options.height));
+    }
   }
   const serializer = new XMLSerializer();
   let source = serializer.serializeToString(clone);
