@@ -4,10 +4,17 @@
 
 ---
 
-## 1. 获取方式
+## 1. 获取与启动方式
 
-- **方式 A（推荐）**：在 Web 仪表盘进入 **「本地 Agent」** 页面，点击 **「下载 codelens-agent.mjs」**。
-- **方式 B（命令行）**：在仓库根目录执行 `./start.sh agent --dir ./your-project --port 4789`，脚本会自动生成并启动 `codelens-agent.mjs`。
+- **方式 A（推荐，直接运行仓库预置脚本）**：在仓库根目录执行以下命令即可，**零依赖、不会触发 `npm install`**：
+  ```bash
+  bash start.sh agent --dir /path/to/your-project --port 4789
+  # 或直接用 Node.js 启动（可拷贝到任意目录独立运行）
+  node codelens-agent.mjs --dir /path/to/your-project --port 4789
+  ```
+- **方式 B（网页下载）**：在 Web 仪表盘进入 **「本地 Agent」** 页面，点击 **「下载 codelens-agent.mjs」**，然后运行 `node codelens-agent.mjs --dir /path/to/your-project --port 4789`。
+
+> **重要提示**：`4789` 端口仅是 Agent 的 WebSocket 与健康检查接口，不是 Web 界面。请同时在另一个终端运行 `bash start.sh`，并在浏览器打开 **`http://localhost:3000`** 连接 `ws://127.0.0.1:4789`。
 
 ---
 
@@ -34,6 +41,9 @@ node codelens-agent.mjs --dir ./my-app --port 4789 --token dev-token-123 --no-re
 
 # 仅导出离线快照报告
 node codelens-agent.mjs --dir ./my-app --export ./report.json
+
+# 导出快照后继续保持监听
+node codelens-agent.mjs --dir ./my-app --export ./report.json --serve
 ```
 
 ---
@@ -99,16 +109,41 @@ node codelens-agent.mjs --dir ./my-app --export ./report.json
 ```json
 {
   "status": "ok",
+  "service": "codelens-agent",
   "project": "my-app",
-  "files": 42
+  "files": 42,
+  "functions": 128,
+  "edges": 64,
+  "circularGroups": 0,
+  "websocket": "ws://127.0.0.1:4789",
+  "hint": "这是本地分析 Agent 的 WebSocket/健康检查端口，不是 Web 界面。请在另一个终端运行 bash start.sh，然后打开 http://localhost:3000 连接此地址。"
 }
 ```
 
 ---
 
-## 6. 安全与隐私说明
+## 6. 运行日志标签说明
+
+Agent 输出采用 `[HH:MM:SS] [标签] 内容` 格式：
+
+| 标签 | 含义 |
+| :--- | :--- |
+| `INFO` | 启动参数、项目名称、扫描目录、`fs.watch` 监控状态与安全配置 |
+| `SCAN` | 初始扫描统计（文件数与语言分布、总体积/行数、函数/依赖边、复杂度与循环依赖、耗时） |
+| `EXPORT` | `--export` 离线 JSON 导出路径确认 |
+| `READY` / `HINT` | 监听的 WebSocket/HTTP 地址以及连接 Web 界面的操作提示 |
+| `HTTP` | 收到健康检查 HTTP 请求（自动过滤 `/favicon.ico`） |
+| `WS` / `AUTH` | WebSocket 客户端连接、断开、非法升级及 `401` Token 拒绝记录 |
+| `REFRESH` | Web 端手动触发全量重扫及耗时 |
+| `READ` | `file:read` 代码片段读取成功、拒绝（`--no-read`）或路径失效记录 |
+| `WATCH` | 文件 `ADDED` / `MODIFIED` / `REMOVED` 增量变化（体积/行数/函数/复杂度差值、重扫耗时与通知客户端数） |
+| `WARN` / `ERROR` | 监控降级、消息解析失败或端口占用等异常信息 |
+
+---
+
+## 7. 安全与隐私说明
 
 - 默认仅绑定 `127.0.0.1`，不对外网暴露端口。
 - `file:read` 仅在用户点击检查器的「从本地 Agent 读取代码片段」时按需触发，且强制校验目标路径位于 `--dir` 目录内。
 - 若团队规范严禁任何源码片段离开本机终端，启动时加上 `--no-read` 即可从 Agent 端彻底禁用文件读取指令。
-- 在 HTTPS 托管的网页中连接本地 `ws://127.0.0.1` 时，若被浏览器的混合内容策略拦截，推荐使用 `--export report.json` 离线导入，或在本地运行 `./start.sh` 通过 `http://localhost:3000` 访问。
+- 在 HTTPS 托管的网页中连接本地 `ws://127.0.0.1` 时，若被浏览器的混合内容策略拦截，推荐使用 `--export report.json` 离线导入，或在本地运行 `bash start.sh` 通过 `http://localhost:3000` 访问。

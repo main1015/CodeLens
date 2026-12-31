@@ -7,6 +7,8 @@ import {
   LayoutDashboard,
   Menu,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plug,
   X,
 } from 'lucide-react';
@@ -53,6 +55,25 @@ const VIEW_TITLES: Record<ViewRoute, string> = {
 export default function App() {
   const [activeView, setActiveView] = useState<ViewRoute>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('codelens_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('codelens_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const [snapshot, setSnapshot] = useState<ProjectSnapshot>(DEMO_SNAPSHOT);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
@@ -498,17 +519,39 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Desktop Sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 flex-col border-r border-slate-200 bg-white lg:flex no-print">
-        <div className="flex h-14 items-center border-b border-slate-200 px-5">
+      <aside
+        className={`fixed inset-y-0 left-0 z-30 hidden flex-col border-r border-slate-200 bg-white transition-[width] duration-200 lg:flex no-print ${
+          sidebarCollapsed ? 'w-16' : 'w-60'
+        }`}
+      >
+        <div
+          className={`flex h-14 items-center border-b border-slate-200 ${
+            sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'
+          }`}
+        >
+          {!sidebarCollapsed && (
+            <button
+              onClick={() => navigate('overview')}
+              className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap"
+            >
+              CodeLens
+            </button>
+          )}
           <button
-            onClick={() => navigate('overview')}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap"
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? '展开左侧边栏' : '收起左侧边栏'}
+            title={sidebarCollapsed ? '展开左侧边栏' : '收起左侧边栏'}
+            className="rounded-md p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
           >
-            CodeLens
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
           </button>
         </div>
 
-        <nav className="flex-1 space-y-1 p-3">
+        <nav className={`flex-1 space-y-1 ${sidebarCollapsed ? 'p-2' : 'p-3'}`}>
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeView === item.key;
@@ -516,34 +559,57 @@ export default function App() {
               <button
                 key={item.key}
                 onClick={() => navigate(item.key)}
-                className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                title={sidebarCollapsed ? item.label : undefined}
+                aria-label={item.label}
+                className={`relative flex w-full items-center rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  sidebarCollapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2'
+                } ${
                   active
                     ? 'bg-blue-50 text-blue-700'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                {!sidebarCollapsed && <span>{item.label}</span>}
                 {item.key === 'changes' && changes.length > 0 && (
-                  <span className="ml-auto font-mono text-[11px] text-slate-500 tabular-nums">
-                    {changes.length}
-                  </span>
+                  sidebarCollapsed ? (
+                    <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-blue-600" />
+                  ) : (
+                    <span className="ml-auto font-mono text-[11px] text-slate-500 tabular-nums">
+                      {changes.length}
+                    </span>
+                  )
                 )}
               </button>
             );
           })}
         </nav>
 
-        <div className="border-t border-slate-200 p-4 text-xs">
-          <div className="font-mono font-medium text-slate-900 truncate">
-            {snapshot.projectName}
-          </div>
-          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
-            {connectionState === 'connected' && (
-              <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            )}
-            <span>{sourceLabel}</span>
-          </div>
+        <div
+          className={`border-t border-slate-200 text-xs ${
+            sidebarCollapsed ? 'flex justify-center p-3' : 'p-4'
+          }`}
+          title={`${snapshot.projectName} · ${sourceLabel}`}
+        >
+          {sidebarCollapsed ? (
+            <span
+              className={`inline-block h-2.5 w-2.5 rounded-full ${
+                connectionState === 'connected' ? 'bg-emerald-500' : 'bg-slate-300'
+              }`}
+            />
+          ) : (
+            <>
+              <div className="font-mono font-medium text-slate-900 truncate">
+                {snapshot.projectName}
+              </div>
+              <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
+                {connectionState === 'connected' && (
+                  <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                )}
+                <span>{sourceLabel}</span>
+              </div>
+            </>
+          )}
         </div>
       </aside>
 
@@ -589,9 +655,13 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex min-h-screen flex-col lg:pl-60">
+      <div
+        className={`flex min-h-screen flex-col transition-[padding] duration-200 ${
+          sidebarCollapsed ? 'lg:pl-16' : 'lg:pl-60'
+        } ${activeView === 'graph' || activeView === 'heatmap' ? 'lg:h-screen lg:overflow-hidden' : ''}`}
+      >
         {/* Top Bar */}
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-sm sm:px-6 no-print">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-sm sm:px-6 no-print">
           <div className="flex min-w-0 items-center gap-3">
             <button
               onClick={() => setMobileMenuOpen(true)}
@@ -634,9 +704,19 @@ export default function App() {
         </header>
 
         {/* Workspace Viewport */}
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6 no-print">
+        <main
+          className={`mx-auto flex w-full flex-1 flex-col no-print ${
+            activeView === 'graph' || activeView === 'heatmap'
+              ? 'min-h-0 max-w-none p-3 sm:p-4'
+              : 'max-w-[1440px] p-4 sm:p-6'
+          }`}
+        >
           {snapshot.source === 'demo' && activeView !== 'agent' && (
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 text-xs text-slate-600">
+            <div
+              className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs text-slate-600 ${
+                activeView === 'graph' || activeView === 'heatmap' ? 'mb-3 pb-2' : 'mb-5 pb-3'
+              }`}
+            >
               <span>
                 当前展示内置演示项目 <strong className="font-mono text-slate-900">shopflow-platform</strong>（JS/TS/React + Python），连接你的本地 Agent 后可实时分析本机项目。
               </span>

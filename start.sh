@@ -18,12 +18,12 @@ cd "$SCRIPT_DIR"
 
 # 终端颜色（非 TTY 时自动关闭）
 if [[ -t 1 ]]; then
-  RED='\033[0;31m'
-  GREEN='\033[0;32m'
-  YELLOW='\033[1;33m'
-  BLUE='\033[0;34m'
-  BOLD='\033[1m'
-  NC='\033[0m'
+  RED=$'\033[0;31m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[1;33m'
+  BLUE=$'\033[0;34m'
+  BOLD=$'\033[1m'
+  NC=$'\033[0m'
 else
   RED='' GREEN='' YELLOW='' BLUE='' BOLD='' NC=''
 fi

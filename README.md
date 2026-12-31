@@ -34,72 +34,167 @@
 
 ---
 
-## 快速开始
+## 快速开始（必读：两个服务与端口）
 
-### 1. 环境要求
+CodeLens 由 **Web 分析界面** 和 **本地分析 Agent** 两部分组成，各自使用不同端口：
 
-- **Node.js**：>= 18.0.0（推荐 20+）
-- **npm**：随 Node.js 自带
-- **GEMINI_API_KEY**（可选）：仅在使用「AI 智能解读」功能时需要；静态分析、图谱、热力图、导出功能不依赖 API Key。
+| 组件 | 默认地址 | 用途 | 能否用浏览器直接打开？ | 依赖安装 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Web 分析界面** | `http://localhost:3000` | 可视化仪表盘、依赖图、热力图、AI 解读、导出报告 | **可以（主界面入口）** | 首次需 `npm install`（`start.sh` 自动执行） |
+| **本地分析 Agent** | `ws://127.0.0.1:4789` | 扫描本地目录、监听文件变动并推送数据 | 不行（访问 `http://127.0.0.1:4789` 仅返回状态 JSON） | **零依赖**，仓库已自带 `codelens-agent.mjs`，无需 `npm install` |
 
-### 2. 使用启动脚本（推荐）
+### 0. 环境准备
 
-赋予执行权限（首次执行）：
+- **Node.js**：>= 18.0.0（推荐 20 LTS 以上），执行 `node -v` 确认版本。
+- **npm**：随 Node.js 自带（仅启动 Web 界面或重新打包 Agent 时需要）。
+- **GEMINI_API_KEY**（可选）：仅在使用「AI 智能解读」时需要；静态分析、图谱、热力图、SVG/PDF 导出均无需配置。
+- **脚本权限**（首次使用可选）：
+  ```bash
+  chmod +x start.sh codelens-agent.mjs
+  ```
+  > 也可直接用 `bash start.sh ...`，无需手动 `chmod`。
+
+---
+
+### 场景 A：最推荐 — 实时分析本地项目（双终端启动）
+
+分析你自己的 JS/TS/React 或 Python 项目并实时监听文件保存变动，请打开 **两个终端**：
+
+**步骤 1：在终端 1 启动 Web 分析界面**
 
 ```bash
-chmod +x start.sh
+# 在 CodeLens 仓库根目录执行（首次会自动检查并安装依赖）
+bash start.sh
 ```
 
-常用命令：
+看到服务监听在 `http://localhost:3000` 后，保持此终端运行。
+
+**步骤 2：在终端 2 启动本地分析 Agent**
 
 ```bash
-# 1. 启动开发服务（自动检查 Node 与依赖，默认端口 3000）
-./start.sh
-
-# 2. 指定自定义端口启动
-PORT=3080 ./start.sh
-
-# 3. 生产构建并以生产模式启动
-./start.sh prod
-
-# 4. 仅执行 TypeScript 检查与前端构建
-./start.sh build
-
-# 5. 检查本地环境、依赖与类型
-./start.sh check
-
-# 6. 提取并启动独立本地分析 Agent
-./start.sh agent --dir ./your-project --port 4789
-
-# 查看完整帮助
-./start.sh --help
+# 将 /path/to/your-project 替换为你的项目路径
+bash start.sh agent --dir /path/to/your-project --port 4789
 ```
 
-### 3. 手动 npm 命令
+> - 因为仓库根目录已预置零依赖脚本 `codelens-agent.mjs`，**此命令会直接用 Node.js 启动，不会触发 `npm install`**。
+> - 也可直接运行：`node codelens-agent.mjs --dir /path/to/your-project --port 4789`。
+
+启动成功后，终端 2 会输出完整汇总日志（示例）：
+
+```text
+[20:32:06] [INFO] 正在扫描目录: /path/to/your-project ...
+
+============================================================
+  CodeLens Local Analysis Agent 已启动
+============================================================
+[20:32:06] [INFO] 项目名称: my-project
+[20:32:06] [INFO] 扫描目录: /path/to/your-project
+[20:32:06] [INFO] 文件监控: 监听中 (fs.watch recursive)
+[20:32:06] [INFO] 安全设置: Token 未启用 | 代码读取(file:read) 允许
+[20:32:06] [SCAN] 初始扫描完成 (耗时 81ms):
+[20:32:06] [SCAN]   文件总数: 42 (ts: 12, tsx: 18, py: 12)
+[20:32:06] [SCAN]   代码规模: 193.8 KB | 总行数 3940 | 代码行 3659
+[20:32:06] [SCAN]   结构指标: 66 个函数 | 40 条依赖边 | 平均复杂度 12.4 (最高 48)
+[20:32:06] [SCAN]   风险分布: 高 3 / 中 8 / 低 31 | 循环依赖 0 组
+------------------------------------------------------------
+[20:32:06] [READY] WebSocket 地址: ws://127.0.0.1:4789
+[20:32:06] [READY] 健康检查接口:   http://127.0.0.1:4789
+[20:32:06] [HINT] 此端口为 Agent 数据服务（非 Web 界面）。
+[20:32:06] [HINT] 请在另一个终端运行: bash start.sh
+[20:32:06] [HINT] 然后打开 http://localhost:3000 ->「本地 Agent」-> 连接 ws://127.0.0.1:4789
+============================================================
+```
+
+**步骤 3：在浏览器中连接 Agent**
+
+1. 打开 **`http://localhost:3000`**（注意是 **3000**，不是 4789）。
+2. 点击左侧导航栏 **「本地 Agent」**。
+3. 确认连接地址为 `ws://127.0.0.1:4789`（如果启动时加了 `--token`，请填入对应令牌或使用带 `?token=...` 的地址）。
+4. 点击 **「连接」**。此时终端 2 会打印 `[WS] 客户端已连接 ... | 已推送初始快照`，页面立即切换为你的真实项目数据。
+
+---
+
+### 场景 B：仅体验内置演示项目（无需启动 Agent）
 
 ```bash
-npm install
+bash start.sh
+```
+
+打开 `http://localhost:3000` 即可直接体验内置的 `shopflow-platform`（JS/TS/React + Python）演示项目和所有可视化视图。
+
+---
+
+### 场景 C：离线导出 JSON 快照（无需启动任何服务）
+
+适用于内网隔离、CI 流水线、或你正在使用 **HTTPS 托管的 Web 页面**（浏览器会阻止 HTTPS 页面连接明文 `ws://`）：
+
+```bash
+# 生成快照 JSON 后自动退出（零依赖，无需 npm install）
+bash start.sh agent --dir /path/to/your-project --export report.json
+```
+
+然后在 Web 界面的 **「本地 Agent」** 页面点击 **「导入 JSON 快照」** 选择 `report.json` 即可。
+
+---
+
+### 场景 D：生产模式构建与启动
+
+```bash
+# 方式 1：一键执行类型/构建并启动生产服务
+bash start.sh prod
+
+# 方式 2：自定义端口运行生产服务
+PORT=3080 bash start.sh prod
+```
+
+---
+
+### 常用启动命令速查
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `bash start.sh` / `bash start.sh dev` | 启动全栈开发服务（默认端口 `3000`） |
+| `PORT=3080 bash start.sh` | 指定自定义端口启动 Web 服务 |
+| `bash start.sh prod` | 执行前端生产构建并以生产模式启动 |
+| `bash start.sh build` | 仅执行 `tsc --noEmit` 类型检查与 `vite build` |
+| `bash start.sh check` | 检查 Node.js 版本、依赖、环境变量与 TS 类型 |
+| `bash start.sh agent --dir <目录> --port 4789` | 启动零依赖本地分析 Agent |
+| `bash start.sh agent --dir <目录> --token <密钥>` | 带令牌校验启动 Agent |
+| `bash start.sh agent --dir <目录> --no-read` | 禁用 `file:read` 源码片段读取，仅推送元数据 |
+| `bash start.sh agent --dir <目录> --export <文件>` | 仅导出离线 JSON 快照并退出 |
+| `bash start.sh --help` | 查看完整帮助信息 |
+
+**手动 npm 命令（不使用 `start.sh` 时）：**
+
+```bash
+npm install      # 安装依赖
 npm run dev      # 启动 Express + Vite 全栈开发服务
 npm run lint     # 执行 tsc --noEmit 类型检查
 npm run build    # 构建前端静态资源至 dist/
 ```
 
-启动后访问：`http://localhost:3000`
+---
+
+### 启动自检与停止方式
+
+- **检查 Web 服务端是否正常**：访问 `http://localhost:3000/api/health`，返回 `{"status":"ok","hasGeminiKey":...}`。
+- **检查 Agent 是否正常**：访问 `http://127.0.0.1:4789`，返回包含 `status`、`project`、`files`、`functions`、`edges`、`circularGroups`、`websocket` 和使用提示的 JSON。
+- **停止服务**：在对应终端按 `Ctrl + C` 即可优雅退出。
 
 ---
 
 ## 环境变量配置
 
-复制 `.env.example` 为 `.env` 并按需修改：
+复制 `.env.example` 为 `.env` 并按需修改（仅 Web 服务端需要，Agent 无需 `.env`）：
 
 ```env
-# 服务端 Gemini API 密钥（仅用于 AI 智能代码与依赖解释）
+# 服务端 Gemini API 密钥（仅用于「AI 智能代码与依赖解释」，可选）
 GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 
 # 应用访问地址（部署环境自动注入）
 APP_URL="http://localhost:3000"
 
-# 可选：自定义服务监听端口（默认 3000）
+# 可选：自定义 Web 服务监听端口（默认 3000）
 PORT=3000
 ```
 
@@ -107,23 +202,20 @@ PORT=3000
 
 ---
 
-## 接入本地分析 Agent
+## 本地分析 Agent 常用用法
 
-1. 打开 Web 界面左侧 **「本地 Agent」** 页面，点击下载 `codelens-agent.mjs`（也可直接运行 `./start.sh agent` 自动生成）。
-2. 在你的目标项目上启动实时监听：
-   ```bash
-   node codelens-agent.mjs --dir /path/to/your-project --port 4789
-   ```
-   如需访问令牌保护：
-   ```bash
-   node codelens-agent.mjs --dir /path/to/your-project --port 4789 --token my-secret
-   ```
-3. 或生成离线 JSON 快照并在页面中导入（适用于内网隔离或 HTTPS 环境浏览器限制 `ws://` 连接的场景）：
-   ```bash
-   node codelens-agent.mjs --dir /path/to/your-project --export report.json
-   ```
+```bash
+# 基本实时监听（推荐通过 start.sh 或直接 node 运行）
+node codelens-agent.mjs --dir /path/to/your-project --port 4789
 
-更多协议字段、事件格式与排查说明请参阅 [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md)。
+# 开启令牌保护并禁止源码片段读取（严格隐私模式）
+node codelens-agent.mjs --dir /path/to/your-project --port 4789 --token my-secret --no-read
+
+# 同时导出离线 JSON 快照并继续保持实时监听
+node codelens-agent.mjs --dir /path/to/your-project --export report.json --serve
+```
+
+完整参数表、WebSocket 协议事件字段与日志说明请参阅 [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md)。
 
 ---
 
@@ -132,13 +224,14 @@ PORT=3000
 ```text
 .
 ├── start.sh                       # 一键启动与运维脚本（dev/prod/build/check/agent）
+├── codelens-agent.mjs             # 预置零依赖本地分析 Agent 脚本（可独立拷贝运行）
 ├── server.ts                      # Express 全栈入口、AI 流式代理与 Vite 中间件
 ├── package.json                   # 依赖与 npm 脚本
 ├── tsconfig.json                  # TypeScript 配置
 ├── vite.config.ts                 # Vite 与 Tailwind CSS v4 配置
 ├── .env.example                   # 环境变量模板
 ├── docs/
-│   ├── AGENT_PROTOCOL.md          # 本地 Agent 参数与 WebSocket 通信协议文档
+│   ├── AGENT_PROTOCOL.md          # 本地 Agent 参数、日志与 WebSocket 通信协议文档
 │   ├── ARCHITECTURE.md            # 系统架构、静态指标算法与接口设计说明
 │   └── CHANGELOG.md               # 版本变更记录
 └── src/
@@ -148,7 +241,7 @@ PORT=3000
     ├── types/analysis.ts          # 快照、节点、依赖边与事件类型定义
     ├── data/demoSnapshot.ts       # 内置演示项目快照（shopflow-platform）
     ├── utils/
-    │   ├── agentScript.ts         # 独立零依赖 codelens-agent.mjs 生成器
+    │   ├── agentScript.ts         # codelens-agent.mjs 单一真源生成器
     │   ├── metrics.ts             # 复杂度分级、热力配色与 Tarjan 循环依赖检测
     │   ├── treemap.ts             # 二分平衡矩形树图布局算法
     │   └── exportUtils.ts         # SVG 与 JSON 文件导出工具
@@ -174,11 +267,22 @@ PORT=3000
 
 ---
 
-## 常见问题
+## 常见问题与排查
 
-1. **HTTPS 预览页无法连接 `ws://127.0.0.1:4789`？**
-   现代浏览器会阻止 HTTPS 页面发起明文 `ws://` 连接。请在本地运行 `./start.sh` 打开 `http://localhost:3000` 连接实时 Agent，或使用 `--export report.json` 导出后通过页面「导入 JSON 快照」查看。
-2. **点击「AI 解释」提示未配置 `GEMINI_API_KEY`？**
-   请在项目根目录创建 `.env`（或在宿主环境的 Secrets 面板）配置 `GEMINI_API_KEY`，然后重启服务。静态分析、图谱与导出功能无需该密钥。
-3. **端口 3000 已被占用？**
-   使用 `PORT=3080 ./start.sh` 即可切换服务监听端口。
+1. **浏览器打开 `http://127.0.0.1:4789` 只看到一段 JSON，看不到界面？**
+   这是正常现象。`4789` 端口是 **本地 Agent 的 WebSocket/健康检查接口**，不是 Web 页面。请另外开一个终端运行 `bash start.sh`，再在浏览器打开 **`http://localhost:3000`**，在「本地 Agent」页面填入 `ws://127.0.0.1:4789` 点击连接。
+2. **HTTPS 预览页无法连接 `ws://127.0.0.1:4789`？**
+   现代浏览器会阻止 HTTPS 页面发起明文 `ws://` 连接。请在本地运行 `bash start.sh` 打开 `http://localhost:3000` 连接实时 Agent，或使用 `--export report.json` 导出后通过页面「导入 JSON 快照」查看。
+3. **运行 `bash start.sh agent` 时需要安装依赖吗？**
+   不需要。根目录已内置零依赖脚本 `codelens-agent.mjs`，只要本机有 Node.js >= 18 即可直接启动；仅在删除了该文件时才会尝试安装依赖并重新生成。
+4. **运行 `npm install` 出现依赖版本冲突（ERESOLVE）？**
+   请确保已拉取最新的 `package.json`（`esbuild` 已升级至 `^0.28.0` 以兼容 `vite@8`），然后删除 `node_modules` 或重新执行 `npm install`。
+5. **点击「AI 解释」提示未配置 `GEMINI_API_KEY`？**
+   请在项目根目录创建 `.env`（或在宿主环境的 Secrets 面板）配置 `GEMINI_API_KEY`，然后重启 Web 服务。静态分析、图谱与导出功能无需该密钥。
+6. **端口 `3000` 或 `4789` 已被占用？**
+   Web 服务使用 `PORT=3080 bash start.sh` 切换端口；Agent 使用 `bash start.sh agent --dir <目录> --port 4790` 切换端口。
+7. **修改了 `src/utils/agentScript.ts` 后如何同步根目录脚本？**
+   执行以下命令重新生成 `codelens-agent.mjs`：
+   ```bash
+   npx tsx -e "import fs from 'node:fs'; import { buildAgentScript } from './src/utils/agentScript.ts'; fs.writeFileSync('./codelens-agent.mjs', buildAgentScript(), 'utf8');"
+   ```

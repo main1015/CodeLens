@@ -1,9 +1,10 @@
-import { useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, FileCode2, Network, Sparkles, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowDownLeft, ArrowUpRight, FileCode2, GripVertical, Network, Sparkles, X } from 'lucide-react';
 import type { FileNode, FunctionSymbol, ProjectSnapshot } from '../types/analysis';
 import {
   formatBytes, FUNCTION_KIND_LABELS, getComplexityColor, getComplexityLabel, getComplexityLevel, LANGUAGE_LABELS,
 } from '../utils/metrics';
+import { CodePreview } from './CodePreview';
 
 interface FileInspectorDrawerProps {
   file: FileNode | null;
@@ -17,10 +18,76 @@ interface FileInspectorDrawerProps {
   onRequestSnippet: (fileId: string) => void;
 }
 
+const MIN_DRAWER_WIDTH = 360;
+const MAX_DRAWER_WIDTH = 960;
+const DEFAULT_DRAWER_WIDTH = 480;
+const STORAGE_KEY = 'codelens_inspector_width';
+
+function clampWidth(w: number): number {
+  const viewportCap = typeof window !== 'undefined' ? Math.max(MIN_DRAWER_WIDTH, Math.min(MAX_DRAWER_WIDTH, window.innerWidth - 64)) : MAX_DRAWER_WIDTH;
+  return Math.round(Math.max(MIN_DRAWER_WIDTH, Math.min(viewportCap, w)));
+}
+
 export function FileInspectorDrawer({
   file, snapshot, agentConnected, onClose, onSelectFile, onFocusInGraph, onExplainFile, onExplainFunction, onRequestSnippet,
 }: FileInspectorDrawerProps) {
   const [activeTab, setActiveTab] = useState<'functions' | 'deps' | 'code'>('functions');
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_DRAWER_WIDTH) return clampWidth(saved);
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_DRAWER_WIDTH;
+  });
+  const [resizing, setResizing] = useState(false);
+
+  useEffect(() => {
+    if (!resizing) return;
+
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const handleMove = (e: PointerEvent) => {
+      const next = clampWidth(window.innerWidth - e.clientX);
+      setDrawerWidth(next);
+    };
+
+    const handleUp = () => {
+      setResizing(false);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+    };
+  }, [resizing]);
+
+  useEffect(() => {
+    if (!resizing) {
+      try {
+        localStorage.setItem(STORAGE_KEY, String(drawerWidth));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [drawerWidth, resizing]);
+
+  useEffect(() => {
+    const onResize = () => setDrawerWidth((w) => clampWidth(w));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   if (!file) return null;
 
   const upstream = snapshot.edges.filter((e) => e.target === file.id);
@@ -28,7 +95,47 @@ export function FileInspectorDrawer({
   const level = getComplexityLevel(file.complexity);
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-200 bg-white shadow-xl no-print">
+    <aside
+      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-[100vw] flex-col border-l border-slate-200 bg-white shadow-xl no-print sm:w-[var(--inspector-width)]"
+      style={{ '--inspector-width': `${drawerWidth}px` } as React.CSSProperties}
+    >
+      {/* Left-edge Resize Handle (desktop/tablet) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整右侧栏宽度"
+        aria-valuemin={MIN_DRAWER_WIDTH}
+        aria-valuemax={MAX_DRAWER_WIDTH}
+        aria-valuenow={drawerWidth}
+        title={`拖拽调整宽度（${MIN_DRAWER_WIDTH}px - ${MAX_DRAWER_WIDTH}px），双击恢复默认`}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          setResizing(true);
+        }}
+        onDoubleClick={() => setDrawerWidth(clampWidth(DEFAULT_DRAWER_WIDTH))}
+        className={`group absolute inset-y-0 -left-1.5 z-50 hidden w-3 cursor-col-resize items-center justify-center sm:flex`}
+      >
+        <div
+          className={`h-full w-0.5 transition-colors ${
+            resizing ? 'bg-blue-500' : 'bg-transparent group-hover:bg-blue-400'
+          }`}
+        />
+        <div
+          className={`pointer-events-none absolute top-1/2 -translate-y-1/2 rounded border px-0.5 py-2 shadow-sm transition-opacity ${
+            resizing
+              ? 'border-blue-400 bg-blue-50 text-blue-600 opacity-100'
+              : 'border-slate-200 bg-white text-slate-400 opacity-0 group-hover:opacity-100'
+          }`}
+        >
+          <GripVertical className="h-3.5 w-3.5" />
+        </div>
+        {resizing && (
+          <div className="pointer-events-none absolute top-3 -left-16 rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-white shadow tabular-nums">
+            {drawerWidth}px
+          </div>
+        )}
+      </div>
+
       <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
         <div className="min-w-0">
           <div className="text-[11px] font-medium text-slate-500">{LANGUAGE_LABELS[file.language]} · {file.dir}</div>
@@ -123,7 +230,7 @@ export function FileInspectorDrawer({
         {activeTab === 'code' && (
           <div>
             {file.snippet ? (
-              <pre className="overflow-x-auto rounded-md border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800"><code>{file.snippet}</code></pre>
+              <CodePreview code={file.snippet} language={file.language} fileKey={file.id} />
             ) : (
               <div className="rounded-md border border-slate-200 bg-slate-50 px-4 py-8 text-center">
                 <FileCode2 className="mx-auto h-6 w-6 text-slate-400" />
