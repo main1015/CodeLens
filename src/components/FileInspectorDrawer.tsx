@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Check, Copy, FileCode2, GripVertical, Network, Radar, ShieldAlert, Sparkles, X } from 'lucide-react';
-import type { FileNode, FunctionSymbol, HealthFinding, ProjectSnapshot } from '../types/analysis';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowDownLeft, ArrowUpRight, Check, Code2, Copy, FileCode2, GripVertical, Network, Radar, ShieldAlert, Sparkles, X } from 'lucide-react';
+import type { CodeHighlightRequest, CodeHighlightTone, FileNode, FunctionSymbol, HealthFinding, ProjectSnapshot } from '../types/analysis';
 import { HEALTH_CATEGORY_LABELS, HEALTH_SEVERITY_LABELS } from '../utils/healthAnalyzer';
 import {
   formatBytes, FUNCTION_KIND_LABELS, getComplexityColor, getComplexityLabel, getComplexityLevel, getImpactedDownstream, LANGUAGE_LABELS,
@@ -12,6 +12,9 @@ interface FileInspectorDrawerProps {
   snapshot: ProjectSnapshot;
   agentConnected: boolean;
   healthFindings?: HealthFinding[];
+  codeFocusRequest?: CodeHighlightRequest | null;
+  onClearCodeFocus?: () => void;
+  onLocateInCode?: (req: Omit<CodeHighlightRequest, 'nonce'>) => void;
   onClose: () => void;
   onSelectFile: (fileId: string) => void;
   onFocusInGraph: (fileId: string) => void;
@@ -33,10 +36,11 @@ function clampWidth(w: number): number {
 }
 
 export function FileInspectorDrawer({
-  file, snapshot, agentConnected, healthFindings = [], onClose, onSelectFile, onFocusInGraph, onHighlightImpact, onExplainFile, onExplainFunction, onRequestSnippet, onWidthChange,
+  file, snapshot, agentConnected, healthFindings = [], codeFocusRequest = null, onClearCodeFocus, onLocateInCode, onClose, onSelectFile, onFocusInGraph, onHighlightImpact, onExplainFile, onExplainFunction, onRequestSnippet, onWidthChange,
 }: FileInspectorDrawerProps) {
   const [activeTab, setActiveTab] = useState<'functions' | 'deps' | 'code'>('functions');
   const [copiedPath, setCopiedPath] = useState(false);
+  const lastCodeFocusNonceRef = useRef<number>(0);
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(STORAGE_KEY));
@@ -97,6 +101,17 @@ export function FileInspectorDrawer({
     onWidthChange?.(drawerWidth);
   }, [drawerWidth, onWidthChange]);
 
+  // Auto-open Code tab and request snippet from local Agent when jumping to a code line
+  useEffect(() => {
+    if (!file || !codeFocusRequest || codeFocusRequest.fileId !== file.id) return;
+    if (codeFocusRequest.nonce === lastCodeFocusNonceRef.current) return;
+    lastCodeFocusNonceRef.current = codeFocusRequest.nonce;
+    setActiveTab('code');
+    if (!file.snippet && agentConnected) {
+      onRequestSnippet(file.id);
+    }
+  }, [file, codeFocusRequest, agentConnected, onRequestSnippet]);
+
   const handleCopyPath = () => {
     if (!file) return;
     navigator.clipboard?.writeText(file.id).then(() => {
@@ -104,6 +119,9 @@ export function FileInspectorDrawer({
       window.setTimeout(() => setCopiedPath(false), 1600);
     }).catch(() => {});
   };
+
+  const findingTone = (severity: HealthFinding['severity']): CodeHighlightTone =>
+    severity === 'critical' || severity === 'high' ? 'danger' : severity === 'medium' ? 'warning' : 'info';
 
   if (!file) return null;
 
@@ -205,7 +223,26 @@ export function FileInspectorDrawer({
                       <div className="truncate font-mono text-xs font-semibold text-slate-900">{fn.name}</div>
                       <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">{FUNCTION_KIND_LABELS[fn.kind]} · L{fn.startLine}-L{fn.endLine} · 参数 {fn.paramsCount}</div>
                     </div>
-                    <button onClick={() => onExplainFunction(fn)} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-50 whitespace-nowrap shrink-0"><Sparkles className="h-3 w-3" />解释</button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {onLocateInCode && (
+                        <button
+                          onClick={() =>
+                            onLocateInCode({
+                              fileId: file.id,
+                              startLine: fn.startLine,
+                              endLine: fn.endLine,
+                              tone: 'info',
+                              label: `函数 ${fn.name}`,
+                            })
+                          }
+                          title="在代码预览中定位并高亮该函数"
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+                        >
+                          <Code2 className="h-3 w-3" />代码
+                        </button>
+                      )}
+                      <button onClick={() => onExplainFunction(fn)} className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-50 whitespace-nowrap"><Sparkles className="h-3 w-3" />解释</button>
+                    </div>
                   </div>
                   <div className="mt-2 flex items-center gap-4 text-[11px] text-slate-600 tabular-nums">
                     <span>圈复杂度 <strong className="font-mono" style={{ color: getComplexityColor(fn.complexity) }}>{fn.complexity}</strong></span>
@@ -272,12 +309,25 @@ export function FileInspectorDrawer({
                 </div>
                 <div className="space-y-1.5">
                   {fileFindings.slice(0, 8).map((item) => (
-                    <div key={item.id} className="rounded border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-[11px]">
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        onLocateInCode?.({
+                          fileId: item.fileId,
+                          startLine: item.line,
+                          endLine: item.line,
+                          tone: findingTone(item.severity),
+                          label: `${HEALTH_CATEGORY_LABELS[item.category]}：${item.message}`,
+                        })
+                      }
+                      className="w-full rounded border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-left text-[11px] transition-colors hover:border-blue-300 hover:bg-blue-50/40"
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-slate-800">{HEALTH_CATEGORY_LABELS[item.category]} · {item.message}</span>
-                        <span className="shrink-0 font-mono text-[10px] text-slate-400">L{item.line} · {HEALTH_SEVERITY_LABELS[item.severity]}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-blue-600">L{item.line} · {HEALTH_SEVERITY_LABELS[item.severity]}</span>
                       </div>
-                    </div>
+                    </button>
                   ))}
                   {fileFindings.length > 8 && (
                     <div className="text-[10px] text-slate-400">其余 {fileFindings.length - 8} 项请在「代码体检」中查看。</div>
@@ -326,15 +376,38 @@ export function FileInspectorDrawer({
         {activeTab === 'code' && (
           <div>
             {file.snippet ? (
-              <CodePreview code={file.snippet} language={file.language} fileKey={file.id} />
+              <CodePreview
+                code={file.snippet}
+                language={file.language}
+                fileKey={file.id}
+                highlightRange={
+                  codeFocusRequest && codeFocusRequest.fileId === file.id
+                    ? {
+                        startLine: codeFocusRequest.startLine,
+                        endLine: codeFocusRequest.endLine,
+                        tone: codeFocusRequest.tone,
+                        label: codeFocusRequest.label,
+                        nonce: codeFocusRequest.nonce,
+                      }
+                    : null
+                }
+                onClearHighlight={onClearCodeFocus}
+              />
             ) : (
               <div className="rounded-md border border-slate-200 bg-slate-50 px-4 py-8 text-center">
                 <FileCode2 className="mx-auto h-6 w-6 text-slate-400" />
+                {codeFocusRequest && codeFocusRequest.fileId === file.id && (
+                  <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800">
+                    待高亮位置：L{codeFocusRequest.startLine}
+                    {codeFocusRequest.endLine > codeFocusRequest.startLine ? `-L${codeFocusRequest.endLine}` : ''}
+                    {codeFocusRequest.label ? ` · ${codeFocusRequest.label}` : ''}
+                  </p>
+                )}
                 <p className="mt-2 text-xs text-slate-600">默认仅同步分析元数据以保护源码隐私。</p>
                 {agentConnected ? (
                   <button onClick={() => onRequestSnippet(file.id)} className="mt-3 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700">从本地 Agent 读取代码片段</button>
                 ) : (
-                  <p className="mt-1.5 text-[11px] text-slate-400">连接本地 Agent 后可按需实时读取本地文件源码。</p>
+                  <p className="mt-1.5 text-[11px] text-slate-400">连接本地 Agent 后可按需实时读取本地文件源码并自动定位高亮。</p>
                 )}
               </div>
             )}

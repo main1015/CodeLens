@@ -19,6 +19,7 @@ import type {
   AgentConnectionState,
   AiConfig,
   CircularGroup,
+  CodeHighlightRequest,
   DuplicateGroup,
   ExplainRequestPayload,
   FileChangeEvent,
@@ -91,6 +92,7 @@ export default function App() {
   const [onlyCircularGraph, setOnlyCircularGraph] = useState(false);
   const [graphFocusRequest, setGraphFocusRequest] = useState<{ fileId: string; nonce: number } | null>(null);
   const [graphHighlightGroup, setGraphHighlightGroup] = useState<{ label: string; fileIds: string[]; nonce: number } | null>(null);
+  const [codeFocusRequest, setCodeFocusRequest] = useState<CodeHighlightRequest | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState(480);
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
@@ -590,6 +592,11 @@ export default function App() {
     );
   };
 
+  const handleLocateInCode = (req: Omit<CodeHighlightRequest, 'nonce'>) => {
+    setSelectedFileId(req.fileId);
+    setCodeFocusRequest({ ...req, nonce: Date.now() });
+  };
+
   const handleFocusInGraph = (fileId: string) => {
     setOnlyCircularGraph(false);
     setSelectedFileId(fileId);
@@ -890,6 +897,7 @@ export default function App() {
               onSelectFile={(id) => setSelectedFileId(id)}
               onFocusInGraph={handleFocusInGraph}
               onHighlightInGraph={handleHighlightInGraph}
+              onLocateInCode={handleLocateInCode}
               onExplainFile={handleExplainFile}
               onExplainDuplicate={handleExplainDuplicate}
               onExplainHealth={handleExplainHealth}
@@ -948,6 +956,9 @@ export default function App() {
         snapshot={snapshot}
         agentConnected={connectionState === 'connected'}
         healthFindings={snapshot.healthFindings}
+        codeFocusRequest={codeFocusRequest}
+        onClearCodeFocus={() => setCodeFocusRequest(null)}
+        onLocateInCode={handleLocateInCode}
         onClose={() => setSelectedFileId(null)}
         onSelectFile={(id) => setSelectedFileId(id)}
         onFocusInGraph={handleFocusInGraph}

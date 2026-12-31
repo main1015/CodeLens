@@ -192,6 +192,17 @@ export interface FileChangeEvent {
 
 export type ExplainMode = 'file' | 'function' | 'cycle' | 'architecture' | 'duplicate' | 'health';
 
+export type CodeHighlightTone = 'danger' | 'warning' | 'info' | 'duplicate';
+
+export interface CodeHighlightRequest {
+  fileId: string;
+  startLine: number;
+  endLine: number;
+  tone?: CodeHighlightTone;
+  label?: string;
+  nonce: number;
+}
+
 export type AiProviderType = 'gemini' | 'ollama' | 'openai_compatible';
 
 export interface AiConfig {

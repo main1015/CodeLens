@@ -1,12 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, Check } from 'lucide-react';
-import type { LanguageType } from '../types/analysis';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Copy, Check, Crosshair, X } from 'lucide-react';
+import type { CodeHighlightTone, LanguageType } from '../types/analysis';
 import { LANGUAGE_LABELS } from '../utils/metrics';
+
+export interface CodeHighlightRange {
+  startLine: number; // 1-indexed inclusive
+  endLine: number;   // 1-indexed inclusive
+  tone?: CodeHighlightTone;
+  label?: string;
+  nonce?: number;
+}
 
 interface CodePreviewProps {
   code: string;
   language: LanguageType;
   fileKey: string;
+  highlightRange?: CodeHighlightRange | null;
+  onClearHighlight?: () => void;
 }
 
 interface FoldRegion {
@@ -65,6 +75,36 @@ const TOKEN_CLASSES: Record<TokenKind, string> = {
   decorator: 'text-rose-600',
   tag: 'text-sky-700',
   punct: 'text-slate-500',
+};
+
+const HIGHLIGHT_STYLES: Record<
+  CodeHighlightTone,
+  { row: string; gutter: string; banner: string; dot: string }
+> = {
+  danger: {
+    row: 'bg-red-100/80 border-l-[3px] border-red-500 hover:bg-red-100',
+    gutter: 'bg-red-100/95 text-red-700 font-semibold border-r-red-200',
+    banner: 'border-red-200 bg-red-50 text-red-800',
+    dot: 'bg-red-500',
+  },
+  warning: {
+    row: 'bg-amber-100/80 border-l-[3px] border-amber-500 hover:bg-amber-100',
+    gutter: 'bg-amber-100/95 text-amber-800 font-semibold border-r-amber-200',
+    banner: 'border-amber-200 bg-amber-50 text-amber-900',
+    dot: 'bg-amber-500',
+  },
+  duplicate: {
+    row: 'bg-violet-100/80 border-l-[3px] border-violet-500 hover:bg-violet-100',
+    gutter: 'bg-violet-100/95 text-violet-800 font-semibold border-r-violet-200',
+    banner: 'border-violet-200 bg-violet-50 text-violet-900',
+    dot: 'bg-violet-500',
+  },
+  info: {
+    row: 'bg-blue-100/80 border-l-[3px] border-blue-500 hover:bg-blue-100',
+    gutter: 'bg-blue-100/95 text-blue-700 font-semibold border-r-blue-200',
+    banner: 'border-blue-200 bg-blue-50 text-blue-900',
+    dot: 'bg-blue-500',
+  },
 };
 
 function tokenizeLines(lines: string[], lang: LanguageType): Token[][] {
@@ -420,9 +460,10 @@ function detectFoldRegions(lines: string[], lang: LanguageType): FoldRegion[] {
   return regions.sort((a, b) => a.startLine - b.startLine);
 }
 
-export function CodePreview({ code, language, fileKey }: CodePreviewProps) {
+export function CodePreview({ code, language, fileKey, highlightRange = null, onClearHighlight }: CodePreviewProps) {
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
   const [copied, setCopied] = useState(false);
+  const firstHighlightRowRef = useRef<HTMLDivElement | null>(null);
 
   // Reset folds when switching files
   useEffect(() => {
@@ -439,6 +480,55 @@ export function CodePreview({ code, language, fileKey }: CodePreviewProps) {
     for (const r of foldRegions) map.set(r.startLine, r);
     return map;
   }, [foldRegions]);
+
+  const normalizedHighlight = useMemo(() => {
+    if (!highlightRange || highlightRange.startLine <= 0) return null;
+    const start = Math.max(1, highlightRange.startLine);
+    const end = Math.max(start, highlightRange.endLine || start);
+    const tone: CodeHighlightTone = highlightRange.tone || 'warning';
+    const outOfRange = start > lines.length;
+    return {
+      start,
+      end,
+      clampedStart: Math.min(start, lines.length),
+      clampedEnd: Math.min(end, lines.length),
+      tone,
+      label: highlightRange.label,
+      nonce: highlightRange.nonce,
+      outOfRange,
+    };
+  }, [highlightRange, lines.length]);
+
+  const scrollToHighlight = useCallback(() => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        firstHighlightRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
+  }, []);
+
+  // Automatically unfold any region enclosing the highlighted range and scroll it into view
+  useEffect(() => {
+    if (!normalizedHighlight || normalizedHighlight.outOfRange) return;
+    const sIdx = normalizedHighlight.clampedStart - 1;
+    const eIdx = normalizedHighlight.clampedEnd - 1;
+    setCollapsed((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const r of foldRegions) {
+        if (next.has(r.startLine) && r.startLine < sIdx && r.endLine >= sIdx) {
+          next.delete(r.startLine);
+          changed = true;
+        }
+        if (next.has(r.startLine) && r.startLine >= sIdx && r.startLine <= eIdx) {
+          next.delete(r.startLine);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    scrollToHighlight();
+  }, [normalizedHighlight?.nonce, normalizedHighlight?.clampedStart, normalizedHighlight?.clampedEnd, normalizedHighlight?.outOfRange, foldRegions, fileKey, code, scrollToHighlight]);
 
   // Compute hidden lines caused by collapsed regions (outermost wins cleanly)
   const visibleRows = useMemo(() => {
@@ -536,33 +626,101 @@ export function CodePreview({ code, language, fileKey }: CodePreviewProps) {
         </div>
       </div>
 
+      {/* Highlight Location Banner */}
+      {normalizedHighlight && (() => {
+        const hs = HIGHLIGHT_STYLES[normalizedHighlight.tone];
+        const rangeText =
+          normalizedHighlight.start === normalizedHighlight.end
+            ? `第 ${normalizedHighlight.start} 行`
+            : `第 ${normalizedHighlight.start}–${normalizedHighlight.end} 行`;
+        return (
+          <div className={`flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${hs.banner}`}>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className={`h-2 w-2 shrink-0 rounded-full ${hs.dot}`} />
+              <span className="font-semibold shrink-0 tabular-nums">已定位 {rangeText}</span>
+              {normalizedHighlight.label && (
+                <span className="truncate opacity-90">· {normalizedHighlight.label}</span>
+              )}
+              {normalizedHighlight.outOfRange && (
+                <span className="shrink-0 opacity-80">（超出当前预览范围，共 {lines.length} 行）</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {!normalizedHighlight.outOfRange && (
+                <button
+                  type="button"
+                  onClick={scrollToHighlight}
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-black/5"
+                >
+                  <Crosshair className="h-3 w-3" />
+                  <span>定位</span>
+                </button>
+              )}
+              {onClearHighlight && (
+                <button
+                  type="button"
+                  onClick={onClearHighlight}
+                  className="inline-flex items-center rounded p-0.5 hover:bg-black/5"
+                  title="清除高亮"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Code Viewport */}
       <div className="overflow-x-auto bg-white py-2 font-mono text-[11.5px] leading-5">
         <div className="min-w-max">
           {visibleRows.map(({ lineIdx, foldedCount, region }) => {
             const isFolded = Boolean(foldedCount);
             const tokens = tokenized[lineIdx] || [];
+            const lineNo = lineIdx + 1;
+            const isHighlighted =
+              Boolean(normalizedHighlight) &&
+              !normalizedHighlight!.outOfRange &&
+              lineNo >= normalizedHighlight!.clampedStart &&
+              lineNo <= normalizedHighlight!.clampedEnd;
+            const isFirstHighlighted =
+              isHighlighted && lineNo === normalizedHighlight!.clampedStart;
+            const hlStyle =
+              isHighlighted && normalizedHighlight
+                ? HIGHLIGHT_STYLES[normalizedHighlight.tone]
+                : null;
             return (
               <div
                 key={lineIdx}
-                className={`group flex items-baseline pr-4 ${
-                  isFolded ? 'bg-blue-50/40' : 'hover:bg-slate-50/80'
+                ref={isFirstHighlighted ? firstHighlightRowRef : undefined}
+                className={`group flex items-baseline pr-4 scroll-my-16 ${
+                  hlStyle
+                    ? hlStyle.row
+                    : isFolded
+                    ? 'bg-blue-50/40'
+                    : 'border-l-[3px] border-transparent hover:bg-slate-50/80'
                 }`}
               >
                 {/* Gutter: Line Number + Fold Toggle */}
-                <div className="sticky left-0 z-10 flex shrink-0 select-none items-center border-r border-slate-100 bg-slate-50/95 pr-1.5 pl-2 text-slate-400">
+                <div
+                  className={`sticky left-0 z-10 flex shrink-0 select-none items-center border-r pr-1.5 pl-1.5 ${
+                    hlStyle
+                      ? hlStyle.gutter
+                      : 'border-slate-100 bg-slate-50/95 text-slate-400'
+                  }`}
+                >
                   <span
                     className="text-right tabular-nums"
                     style={{ width: `${gutterWidthCh}ch` }}
                   >
-                    {lineIdx + 1}
+                    {lineNo}
                   </span>
                   <span className="ml-1 flex w-4 items-center justify-center">
                     {region ? (
                       <button
                         type="button"
                         onClick={() => toggleFold(region.startLine)}
-                        aria-label={isFolded ? `展开第 ${lineIdx + 1} 行代码块` : `折叠第 ${lineIdx + 1} 行代码块`}
+                        aria-label={isFolded ? `展开第 ${lineNo} 行代码块` : `折叠第 ${lineNo} 行代码块`}
                         title={
                           isFolded
                             ? `展开 (${region.startLine + 1}–${region.endLine + 1} 行)`

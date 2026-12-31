@@ -352,8 +352,9 @@ export function DependencyGraphView({
   const dragMovedRef = useRef(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoveredColId, setHoveredColId] = useState<string | null>(null);
-  const [pulseFileId, setPulseFileId] = useState<string | null>(null);
+  const [pulseState, setPulseState] = useState<{ fileId: string; nonce: number } | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
+  const pulseNonceRef = useRef<number>(0);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const hasMeasuredRef = useRef(false);
   const hasFittedKeyRef = useRef<string>('');
@@ -382,11 +383,12 @@ export function DependencyGraphView({
   }, [selectedFileId, onlyNeighbors]);
 
   const triggerPulse = useCallback((fileId: string) => {
-    setPulseFileId(fileId);
+    const nonce = ++pulseNonceRef.current;
+    setPulseState({ fileId, nonce });
     if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
     pulseTimerRef.current = window.setTimeout(() => {
-      setPulseFileId((cur) => (cur === fileId ? null : cur));
-    }, 2400);
+      setPulseState((cur) => (cur && cur.nonce === nonce ? null : cur));
+    }, 2600);
   }, []);
 
   const getUsableViewportWidth = useCallback(() => {
@@ -482,8 +484,11 @@ export function DependencyGraphView({
       const panY = options?.alignTop
         ? pad - by * nextZoom
         : (vh - bh * nextZoom) / 2 - by * nextZoom;
+      const nextPan = { x: panX, y: panY };
+      zoomRef.current = nextZoom;
+      panRef.current = nextPan;
       setZoom(nextZoom);
-      setPan({ x: panX, y: panY });
+      setPan(nextPan);
     },
     [getUsableViewportWidth]
   );
@@ -496,12 +501,13 @@ export function DependencyGraphView({
   useEffect(() => {
     if (filteredFiles.length === 0 || !hasMeasuredRef.current) return;
     if (pendingFocusRef.current) return;
+    if (focusRequest && focusRequest.nonce !== lastHandledNonceRef.current) return;
     const key = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${onlyNeighbors ? selectedFileId : ''}|${filteredFiles.length}`;
     if (hasFittedKeyRef.current !== key) {
       hasFittedKeyRef.current = key;
       fitAll();
     }
-  }, [snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, viewportSize, fitAll]);
+  }, [focusRequest, snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, viewportSize, fitAll]);
 
   // Smooth cursor-centered wheel zoom (non-passive, exact CSS pixel space)
   useEffect(() => {
@@ -554,11 +560,14 @@ export function DependencyGraphView({
       const nextZoom = clampZoom(Math.min(maxZ, Math.max(zoomRef.current, minZ)));
       const usableW = getUsableViewportWidth();
       const { h: vh } = viewportRefSize.current;
-      setZoom(nextZoom);
-      setPan({
+      const nextPan = {
         x: usableW / 2 - (pos.x + pos.w / 2) * nextZoom,
         y: vh / 2 - (pos.y + pos.h / 2) * nextZoom,
-      });
+      };
+      zoomRef.current = nextZoom;
+      panRef.current = nextPan;
+      setZoom(nextZoom);
+      setPan(nextPan);
       if (options?.pulse !== false) {
         triggerPulse(fileId);
       }
@@ -568,35 +577,31 @@ export function DependencyGraphView({
   );
 
   // Receive external focus requests (e.g. from FileInspectorDrawer "在图中定位")
+  // Always depends on `focusRequest` so re-clicking locate while already on the graph executes immediately!
   useEffect(() => {
-    if (!focusRequest || focusRequest.nonce === lastHandledNonceRef.current) return;
-    lastHandledNonceRef.current = focusRequest.nonce;
-    pendingFocusRef.current = focusRequest;
+    if (!focusRequest) return;
+    if (focusRequest.nonce !== lastHandledNonceRef.current) {
+      lastHandledNonceRef.current = focusRequest.nonce;
+      pendingFocusRef.current = focusRequest;
 
-    // Ensure the target node is not hidden by active filters
-    const targetFile = snapshot.files.find((f) => f.id === focusRequest.fileId);
-    if (targetFile) {
-      if (langFilter !== 'all' && targetFile.language !== langFilter) setLangFilter('all');
-      if (onlyCircular) {
-        const circ = new Set<string>();
-        for (const g of snapshot.circularGroups) g.cycle.forEach((id) => circ.add(id));
-        if (!circ.has(targetFile.id)) setOnlyCircular(false);
+      // Ensure the target node is not hidden by active filters
+      const targetFile = snapshot.files.find((f) => f.id === focusRequest.fileId);
+      if (targetFile) {
+        if (langFilter !== 'all' && targetFile.language !== langFilter) setLangFilter('all');
+        if (onlyCircular && !circularIdSet.has(targetFile.id)) setOnlyCircular(false);
+        if (onlyNeighbors && selectedFileId !== targetFile.id) setOnlyNeighbors(false);
+        if (query.trim() && !targetFile.id.toLowerCase().includes(query.trim().toLowerCase())) setQuery('');
       }
-      if (onlyNeighbors && selectedFileId !== targetFile.id) setOnlyNeighbors(false);
-      if (query.trim() && !targetFile.id.toLowerCase().includes(query.trim().toLowerCase())) setQuery('');
     }
-  }, [focusRequest, snapshot.files, snapshot.circularGroups, langFilter, onlyCircular, onlyNeighbors, selectedFileId, query]);
 
-  // Execute pending focus request as soon as viewport is measured and node is present
-  useEffect(() => {
     const req = pendingFocusRef.current;
     if (!req || !hasMeasuredRef.current) return;
     if (!nodeMap.has(req.fileId)) return;
     pendingFocusRef.current = null;
     // Mark current layout key as fitted so auto-fitAll won't override this focus jump
     hasFittedKeyRef.current = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${onlyNeighbors ? selectedFileId : ''}|${filteredFiles.length}`;
-    focusNodeById(req.fileId, { minZoom: 1.0, maxZoom: 1.25, pulse: true });
-  }, [nodeMap, viewportSize, snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, focusNodeById]);
+    focusNodeById(req.fileId, { minZoom: 1.05, maxZoom: 1.25, pulse: true });
+  }, [focusRequest, nodeMap, viewportSize, snapshot.files, snapshot.projectName, snapshot.scannedAt, circularIdSet, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, query, focusNodeById]);
 
   const setExactReadableZoom = () => {
     const targetZoom = 1.0;
@@ -1114,7 +1119,7 @@ export function DependencyGraphView({
                 {Array.from(nodeMap.values()).map((pos) => {
                   const { file } = pos;
                   const isSelected = selectedFileId === file.id;
-                  const isPulsing = pulseFileId === file.id;
+                  const isPulsing = pulseState?.fileId === file.id;
                   const isMatched = searchLower.length > 0 && file.id.toLowerCase().includes(searchLower);
                   const isGroupHighlighted = highlightSet.size > 0 && highlightSet.has(file.id);
                   const isRecent = recentChangedIds.has(file.id);
@@ -1143,16 +1148,16 @@ export function DependencyGraphView({
                       }}
                     >
                       <title>{file.id}</title>
-                      {isPulsing && (
-                        <>
+                      {isPulsing && pulseState && (
+                        <g key={pulseState.nonce}>
                           <rect x={-6} y={-6} width={pos.w + 12} height={pos.h + 12} rx={11} fill="none" stroke="#2563eb" strokeWidth={2.5} opacity={0.9}>
-                            <animate attributeName="opacity" values="0.95;0.15;0.95" dur="0.8s" repeatCount="3" />
-                            <animate attributeName="stroke-width" values="3;1.5;3" dur="0.8s" repeatCount="3" />
+                            <animate attributeName="opacity" values="0.95;0.15;0.95" dur="0.75s" repeatCount="3" />
+                            <animate attributeName="stroke-width" values="3.5;1.5;3.5" dur="0.75s" repeatCount="3" />
                           </rect>
-                          <rect x={-10} y={-10} width={pos.w + 20} height={pos.h + 20} rx={14} fill="none" stroke="#60a5fa" strokeWidth={1.5}>
-                            <animate attributeName="opacity" values="0.8;0;0.8" dur="0.8s" repeatCount="3" />
+                          <rect x={-12} y={-12} width={pos.w + 24} height={pos.h + 24} rx={15} fill="none" stroke="#3b82f6" strokeWidth={1.8}>
+                            <animate attributeName="opacity" values="0.85;0;0.85" dur="0.75s" repeatCount="3" />
                           </rect>
-                        </>
+                        </g>
                       )}
                       <rect width={pos.w} height={pos.h} rx={7} fill={isSelected ? '#eff6ff' : isGroupHighlighted ? '#fff1f2' : '#ffffff'} stroke={isSelected ? '#2563eb' : isGroupHighlighted ? '#e11d48' : isRecent ? '#f59e0b' : isMatched ? '#2563eb' : '#cbd5e1'} strokeWidth={isSelected || isGroupHighlighted || isRecent || isMatched ? 2.2 : 1} />
                       <rect x={8} y={6} width={18} height={3} rx={1.5} fill={getComplexityColor(file.complexity)} />

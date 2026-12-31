@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Code2,
   Copy,
   Download,
   Flame,
@@ -19,6 +20,8 @@ import {
   Unlink,
 } from 'lucide-react';
 import type {
+  CodeHighlightRequest,
+  CodeHighlightTone,
   DuplicateGroup,
   ExplainRequestPayload,
   FileNode,
@@ -51,6 +54,7 @@ interface CodeHealthViewProps {
   onSelectFile: (fileId: string) => void;
   onFocusInGraph: (fileId: string) => void;
   onHighlightInGraph: (fileIds: string[], label: string) => void;
+  onLocateInCode: (req: Omit<CodeHighlightRequest, 'nonce'>) => void;
   onExplainFile: (file: FileNode) => void;
   onExplainDuplicate: (group: DuplicateGroup) => void;
   onExplainHealth: (payload: NonNullable<ExplainRequestPayload['health']>) => void;
@@ -87,11 +91,26 @@ export function CodeHealthView({
   onSelectFile,
   onFocusInGraph,
   onHighlightInGraph,
+  onLocateInCode,
   onExplainFile,
   onExplainDuplicate,
   onExplainHealth,
   onRefreshSnapshot,
 }: CodeHealthViewProps) {
+  const severityToTone = (sev: HealthSeverity): CodeHighlightTone =>
+    sev === 'critical' || sev === 'high' ? 'danger' : sev === 'medium' ? 'warning' : 'info';
+
+  const findSymbolLine = (fileId: string, symbol: string): number => {
+    const file = snapshot.files.find((f) => f.id === fileId);
+    if (!file?.snippet) return 1;
+    const lines = file.snippet.split(/\r?\n/);
+    const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\b${escaped}\\b`);
+    const idx = lines.findIndex((l) => /export|def |class |function |const /.test(l) && re.test(l));
+    if (idx !== -1) return idx + 1;
+    const anyIdx = lines.findIndex((l) => re.test(l));
+    return anyIdx !== -1 ? anyIdx + 1 : 1;
+  };
   const [activeTab, setActiveTab] = useState<HealthTab>('shishan');
   const [layerRules, setLayerRules] = useState<LayerRule[]>(() => loadLayerRules());
   const [newRuleName, setNewRuleName] = useState('');
@@ -508,10 +527,39 @@ export function CodeHealthView({
                         <td className="px-3 py-2.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
                             <button
-                              onClick={() => onSelectFile(entry.file.id)}
-                              className="rounded px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                              onClick={() => {
+                                const firstFinding = findings.find((f) => f.fileId === entry.file.id);
+                                if (entry.longestFn) {
+                                  onLocateInCode({
+                                    fileId: entry.file.id,
+                                    startLine: entry.longestFn.startLine,
+                                    endLine: entry.longestFn.endLine,
+                                    tone: 'warning',
+                                    label: `最长函数 ${entry.longestFn.name}（${entry.longestFnLines} 行）`,
+                                  });
+                                } else if (firstFinding) {
+                                  onLocateInCode({
+                                    fileId: entry.file.id,
+                                    startLine: firstFinding.line,
+                                    endLine: firstFinding.line,
+                                    tone: severityToTone(firstFinding.severity),
+                                    label: firstFinding.message,
+                                  });
+                                } else {
+                                  onLocateInCode({
+                                    fileId: entry.file.id,
+                                    startLine: 1,
+                                    endLine: 1,
+                                    tone: 'info',
+                                    label: entry.reasons[0] || entry.file.name,
+                                  });
+                                }
+                              }}
+                              title="在代码预览中定位并高亮关键区域"
+                              className="inline-flex items-center gap-0.5 rounded px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                             >
-                              详情
+                              <Code2 className="h-3 w-3" />
+                              代码
                             </button>
                             <button
                               onClick={() => onFocusInGraph(entry.file.id)}
@@ -609,17 +657,42 @@ export function CodeHealthView({
                           </span>
                           <span className="text-xs font-medium text-slate-900">{item.message}</span>
                         </div>
-                        <button
-                          onClick={() => onSelectFile(item.fileId)}
-                          className="font-mono text-[11px] text-blue-600 hover:underline shrink-0"
-                        >
-                          {item.fileId}:{item.line}
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            onClick={() =>
+                              onLocateInCode({
+                                fileId: item.fileId,
+                                startLine: item.line,
+                                endLine: item.line,
+                                tone: severityToTone(item.severity),
+                                label: `${HEALTH_CATEGORY_LABELS[item.category]}：${item.message}`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-0.5 font-mono text-[11px] font-medium text-blue-700 transition-colors hover:bg-blue-100"
+                            title="打开源码并高亮定位到该行"
+                          >
+                            <Code2 className="h-3 w-3" />
+                            {item.fileId}:{item.line}
+                          </button>
+                        </div>
                       </div>
                       {item.snippet && (
-                        <pre className="mt-2 overflow-x-auto rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onLocateInCode({
+                              fileId: item.fileId,
+                              startLine: item.line,
+                              endLine: item.line,
+                              tone: severityToTone(item.severity),
+                              label: `${HEALTH_CATEGORY_LABELS[item.category]}：${item.message}`,
+                            })
+                          }
+                          className="mt-2 block w-full overflow-x-auto rounded bg-slate-900 px-2.5 py-1.5 text-left font-mono text-[11px] text-slate-100 transition-opacity hover:opacity-90"
+                          title="点击定位到源码对应行"
+                        >
                           {item.snippet}
-                        </pre>
+                        </button>
                       )}
                       <p className="mt-1.5 text-[11px] text-slate-500">建议：{item.suggestion}</p>
                     </div>
@@ -659,17 +732,41 @@ export function CodeHealthView({
                     </div>
                     <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-2">
                       {group.occurrences.map((occ, oi) => (
-                        <div key={`${occ.fileId}-${occ.startLine}-${oi}`} className="min-w-0 rounded border border-slate-200 bg-slate-50/60">
-                          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-2.5 py-1.5">
+                        <div key={`${occ.fileId}-${occ.startLine}-${oi}`} className="min-w-0 rounded border border-violet-200 bg-violet-50/30">
+                          <div className="flex items-center justify-between gap-2 border-b border-violet-200/70 bg-violet-50/60 px-2.5 py-1.5">
                             <button
-                              onClick={() => onSelectFile(occ.fileId)}
-                              className="truncate font-mono text-[11px] font-medium text-blue-600 hover:underline"
+                              onClick={() =>
+                                onLocateInCode({
+                                  fileId: occ.fileId,
+                                  startLine: occ.startLine,
+                                  endLine: occ.endLine,
+                                  tone: 'duplicate',
+                                  label: `相似片段 #${idx + 1}（相似度 ${group.similarity}%）`,
+                                })
+                              }
+                              className="truncate font-mono text-[11px] font-medium text-violet-700 hover:underline"
                             >
                               {occ.fileId}
                             </button>
-                            <span className="shrink-0 font-mono text-[10px] text-slate-500 tabular-nums">
-                              L{occ.startLine}-L{occ.endLine}
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-[10px] text-violet-600 tabular-nums">
+                                L{occ.startLine}-L{occ.endLine}
+                              </span>
+                              <button
+                                onClick={() =>
+                                  onLocateInCode({
+                                    fileId: occ.fileId,
+                                    startLine: occ.startLine,
+                                    endLine: occ.endLine,
+                                    tone: 'duplicate',
+                                    label: `相似片段 #${idx + 1}（相似度 ${group.similarity}%）`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-0.5 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-violet-700 border border-violet-200 hover:bg-violet-100"
+                              >
+                                <Code2 className="h-3 w-3" />定位
+                              </button>
+                            </div>
                           </div>
                           <pre className="max-h-44 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-slate-800">
                             {occ.preview}
@@ -756,9 +853,20 @@ export function CodeHealthView({
                             <td className="px-3 py-2 font-mono font-medium text-slate-900">{d.symbol}</td>
                             <td className="px-3 py-2">
                               <button
-                                onClick={() => onSelectFile(d.fileId)}
-                                className="font-mono text-blue-600 hover:underline"
+                                onClick={() => {
+                                  const line = findSymbolLine(d.fileId, d.symbol);
+                                  onLocateInCode({
+                                    fileId: d.fileId,
+                                    startLine: line,
+                                    endLine: line,
+                                    tone: 'info',
+                                    label: `疑似未引用导出：${d.symbol}`,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 font-mono text-blue-600 hover:underline"
+                                title="在代码预览中定位导出定义"
                               >
+                                <Code2 className="h-3 w-3 shrink-0" />
                                 {d.fileId}
                               </button>
                             </td>
