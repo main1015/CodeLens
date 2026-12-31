@@ -19,25 +19,86 @@ interface PositionedNode {
   w: number;
   h: number;
   layer: number;
+  colId: string;
 }
 
-const CANVAS_W = 1200;
-const CANVAS_H = 760;
-const NODE_W = 158;
+interface GraphColumn {
+  id: string;
+  title: string;
+  fullTitle: string;
+  subtitle: string;
+  badge: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  index: number;
+  accent: string;
+  bg: string;
+  headerBg: string;
+  border: string;
+}
+
+interface GraphLayoutResult {
+  nodes: PositionedNode[];
+  columns: GraphColumn[];
+  canvasW: number;
+  canvasH: number;
+}
+
+const BASE_CANVAS_W = 1200;
+const BASE_CANVAS_H = 760;
+const NODE_W = 160;
 const NODE_H = 54;
 const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 3.0;
+const HEADER_H = 54;
+const PAD_X = 28;
+const PAD_TOP = 20;
+const PAD_BOTTOM = 22;
+const COL_PAD_X = 16;
+const COL_GAP = 28;
+
+const DIR_PALETTE = [
+  { accent: '#2563eb', bg: '#f8fbff', headerBg: '#eff6ff', border: '#bfdbfe' },
+  { accent: '#0d9488', bg: '#f6fcfb', headerBg: '#ecfdf5', border: '#99f6e4' },
+  { accent: '#7c3aed', bg: '#faf8ff', headerBg: '#f5f3ff', border: '#ddd6fe' },
+  { accent: '#d97706', bg: '#fffcf5', headerBg: '#fffbeb', border: '#fde68a' },
+  { accent: '#0284c7', bg: '#f7fbff', headerBg: '#f0f9ff', border: '#bae6fd' },
+  { accent: '#e11d48', bg: '#fff8f9', headerBg: '#fff1f2', border: '#fecdd3' },
+];
+
+const LAYER_PALETTE = [
+  { accent: '#1d4ed8', bg: '#f4f8ff', headerBg: '#dbeafe', border: '#93c5fd' },
+  { accent: '#2563eb', bg: '#f7faff', headerBg: '#e0eaff', border: '#bfdbfe' },
+  { accent: '#3b82f6', bg: '#f8fbff', headerBg: '#e8f1ff', border: '#c7d9fc' },
+  { accent: '#4f46e5', bg: '#f8f8ff', headerBg: '#e9e8ff', border: '#c7d2fe' },
+  { accent: '#0f766e', bg: '#f4fbfa', headerBg: '#ccfbf1', border: '#99f6e4' },
+  { accent: '#475569', bg: '#f8fafc', headerBg: '#e2e8f0', border: '#cbd5e1' },
+];
 
 function clampZoom(z: number): number {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(2))));
 }
 
-export function computeGraphLayout(
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 6) return `${text.slice(0, maxChars - 1)}…`;
+  const left = Math.ceil((maxChars - 1) * 0.45);
+  const right = maxChars - 1 - left;
+  return `${text.slice(0, left)}…${text.slice(text.length - right)}`;
+}
+
+function computeFullLayout(
   files: FileNode[],
   edges: DependencyEdge[],
   mode: 'layered' | 'directory'
-): PositionedNode[] {
-  if (files.length === 0) return [];
+): GraphLayoutResult {
+  if (files.length === 0) {
+    return { nodes: [], columns: [], canvasW: BASE_CANVAS_W, canvasH: BASE_CANVAS_H };
+  }
+
+  let grouped: Array<{ id: string; label: string; badge: string; list: FileNode[] }> = [];
 
   if (mode === 'directory') {
     const groups = new Map<string, FileNode[]>();
@@ -46,68 +107,146 @@ export function computeGraphLayout(
       groups.get(f.dir)!.push(f);
     }
     const dirNames = Array.from(groups.keys()).sort();
-    const colGap = (CANVAS_W - 100) / Math.max(1, dirNames.length);
-    const placed: PositionedNode[] = [];
-    dirNames.forEach((dir, cIdx) => {
-      const list = groups.get(dir)!.sort((a, b) => b.complexity - a.complexity);
-      const rowStep = Math.max(76, Math.min(118, (CANVAS_H - 120) / Math.max(1, list.length)));
-      const startY = (CANVAS_H - (list.length - 1) * rowStep) / 2;
-      const cx = 50 + colGap * cIdx + colGap / 2;
-      list.forEach((file, rIdx) => {
-        placed.push({ file, x: cx - NODE_W / 2, y: startY + rIdx * rowStep - NODE_H / 2, w: NODE_W, h: NODE_H, layer: cIdx });
+    grouped = dirNames.map((dir, idx) => ({
+      id: `dir:${dir}`,
+      label: dir,
+      badge: `D${idx + 1}`,
+      list: groups.get(dir)!.sort((a, b) => b.complexity - a.complexity),
+    }));
+  } else {
+    const validIds = new Set(files.map((f) => f.id));
+    const outMap = new Map<string, string[]>();
+    const inCount = new Map<string, number>();
+    for (const f of files) { outMap.set(f.id, []); inCount.set(f.id, 0); }
+    for (const e of edges) {
+      if (validIds.has(e.source) && validIds.has(e.target) && e.source !== e.target) {
+        outMap.get(e.source)!.push(e.target);
+        inCount.set(e.target, (inCount.get(e.target) || 0) + 1);
+      }
+    }
+
+    const layerMap = new Map<string, number>();
+    const queue: string[] = [];
+    for (const f of files) {
+      if ((inCount.get(f.id) || 0) === 0) { layerMap.set(f.id, 0); queue.push(f.id); }
+    }
+    if (queue.length === 0 && files.length > 0) { layerMap.set(files[0].id, 0); queue.push(files[0].id); }
+
+    let head = 0;
+    while (head < queue.length && head < files.length * 4) {
+      const cur = queue[head++];
+      const curLayer = layerMap.get(cur) || 0;
+      if (curLayer >= 6) continue;
+      for (const next of outMap.get(cur) || []) {
+        if (layerMap.get(next) === undefined) { layerMap.set(next, curLayer + 1); queue.push(next); }
+      }
+    }
+    for (const f of files) if (!layerMap.has(f.id)) layerMap.set(f.id, 2);
+
+    const buckets = new Map<number, FileNode[]>();
+    for (const f of files) {
+      const l = layerMap.get(f.id) || 0;
+      if (!buckets.has(l)) buckets.set(l, []);
+      buckets.get(l)!.push(f);
+    }
+    const layers = Array.from(buckets.keys()).sort((a, b) => a - b);
+    const totalLayers = layers.length;
+    grouped = layers.map((layerKey, colIdx) => {
+      let roleLabel = `中间层`;
+      if (totalLayers === 1) roleLabel = '单层模块';
+      else if (colIdx === 0) roleLabel = '入口 / 顶层';
+      else if (colIdx === totalLayers - 1) roleLabel = '底层 / 基础';
+      return {
+        id: `layer:${layerKey}`,
+        label: roleLabel,
+        badge: `L${colIdx}`,
+        list: buckets.get(layerKey)!.sort((a, b) => a.dir.localeCompare(b.dir) || b.complexity - a.complexity),
+      };
+    });
+  }
+
+  const colCount = grouped.length;
+  const maxRows = Math.max(1, ...grouped.map((g) => g.list.length));
+  const minColW = NODE_W + COL_PAD_X * 2;
+  const naturalColW = (BASE_CANVAS_W - PAD_X * 2 - COL_GAP * (colCount - 1)) / Math.max(1, colCount);
+  const colW = Math.max(minColW, Math.min(280, naturalColW));
+  const canvasW = Math.max(BASE_CANVAS_W, PAD_X * 2 + colCount * colW + COL_GAP * (colCount - 1));
+  const rowStep = 76;
+  const colInnerTop = HEADER_H + 18;
+  const colInnerBottom = 20;
+  const naturalBodyH = Math.max(
+    BASE_CANVAS_H - PAD_TOP - PAD_BOTTOM - HEADER_H - 36,
+    maxRows * rowStep + 10
+  );
+  const colH = HEADER_H + naturalBodyH + colInnerBottom;
+  const canvasH = Math.max(BASE_CANVAS_H, PAD_TOP + colH + PAD_BOTTOM);
+
+  const totalContentW = colCount * colW + COL_GAP * (colCount - 1);
+  const startX = (canvasW - totalContentW) / 2;
+
+  const nodes: PositionedNode[] = [];
+  const columns: GraphColumn[] = [];
+
+  grouped.forEach((group, cIdx) => {
+    const colX = startX + cIdx * (colW + COL_GAP);
+    const colY = PAD_TOP;
+    const palette =
+      mode === 'directory'
+        ? DIR_PALETTE[cIdx % DIR_PALETTE.length]
+        : LAYER_PALETTE[Math.min(cIdx, LAYER_PALETTE.length - 1)];
+
+    const totalComplexity = group.list.reduce((s, f) => s + f.complexity, 0);
+    const totalLines = group.list.reduce((s, f) => s + f.codeLines, 0);
+    const maxTitleChars = Math.max(10, Math.floor((colW - (mode === 'layered' ? 58 : 38)) / 6.7));
+
+    columns.push({
+      id: group.id,
+      title: mode === 'directory' ? truncateMiddle(group.label, maxTitleChars) : group.label,
+      fullTitle: group.label,
+      subtitle:
+        mode === 'directory'
+          ? `${group.list.length} 文件 · ${totalLines} 行 · 复杂度 ${totalComplexity}`
+          : `${group.list.length} 文件 · 总复杂度 ${totalComplexity}`,
+      badge: group.badge,
+      x: colX,
+      y: colY,
+      w: colW,
+      h: colH,
+      index: cIdx,
+      accent: palette.accent,
+      bg: palette.bg,
+      headerBg: palette.headerBg,
+      border: palette.border,
+    });
+
+    const usableH = colH - colInnerTop - colInnerBottom;
+    const listLen = group.list.length;
+    const effectiveStep = Math.max(68, Math.min(110, usableH / Math.max(1, listLen)));
+    const firstNodeY =
+      colY + colInnerTop + Math.max(0, (usableH - ((listLen - 1) * effectiveStep + NODE_H)) / 2);
+
+    group.list.forEach((file, rIdx) => {
+      nodes.push({
+        file,
+        x: colX + (colW - NODE_W) / 2,
+        y: firstNodeY + rIdx * effectiveStep,
+        w: NODE_W,
+        h: NODE_H,
+        layer: cIdx,
+        colId: group.id,
       });
     });
-    return placed;
-  }
-
-  const validIds = new Set(files.map((f) => f.id));
-  const outMap = new Map<string, string[]>();
-  const inCount = new Map<string, number>();
-  for (const f of files) { outMap.set(f.id, []); inCount.set(f.id, 0); }
-  for (const e of edges) {
-    if (validIds.has(e.source) && validIds.has(e.target) && e.source !== e.target) {
-      outMap.get(e.source)!.push(e.target);
-      inCount.set(e.target, (inCount.get(e.target) || 0) + 1);
-    }
-  }
-
-  const layerMap = new Map<string, number>();
-  const queue: string[] = [];
-  for (const f of files) {
-    if ((inCount.get(f.id) || 0) === 0) { layerMap.set(f.id, 0); queue.push(f.id); }
-  }
-  if (queue.length === 0 && files.length > 0) { layerMap.set(files[0].id, 0); queue.push(files[0].id); }
-
-  let head = 0;
-  while (head < queue.length && head < files.length * 4) {
-    const cur = queue[head++];
-    const curLayer = layerMap.get(cur) || 0;
-    if (curLayer >= 6) continue;
-    for (const next of outMap.get(cur) || []) {
-      if (layerMap.get(next) === undefined) { layerMap.set(next, curLayer + 1); queue.push(next); }
-    }
-  }
-  for (const f of files) if (!layerMap.has(f.id)) layerMap.set(f.id, 2);
-
-  const buckets = new Map<number, FileNode[]>();
-  for (const f of files) {
-    const l = layerMap.get(f.id) || 0;
-    if (!buckets.has(l)) buckets.set(l, []);
-    buckets.get(l)!.push(f);
-  }
-  const layers = Array.from(buckets.keys()).sort((a, b) => a - b);
-  const colStep = (CANVAS_W - 100) / Math.max(1, layers.length);
-  const placed: PositionedNode[] = [];
-  layers.forEach((layerKey, colIdx) => {
-    const list = buckets.get(layerKey)!.sort((a, b) => a.dir.localeCompare(b.dir) || b.complexity - a.complexity);
-    const rowStep = Math.max(78, Math.min(124, (CANVAS_H - 110) / Math.max(1, list.length)));
-    const startY = (CANVAS_H - (list.length - 1) * rowStep) / 2;
-    const cx = 50 + colStep * colIdx + colStep / 2;
-    list.forEach((file, rowIdx) => {
-      placed.push({ file, x: cx - NODE_W / 2, y: startY + rowIdx * rowStep - NODE_H / 2, w: NODE_W, h: NODE_H, layer: colIdx });
-    });
   });
-  return placed;
+
+  return { nodes, columns, canvasW, canvasH };
+}
+
+export function computeGraphLayout(
+  files: FileNode[],
+  edges: DependencyEdge[],
+  mode: 'layered' | 'directory'
+): PositionedNode[] {
+  return computeFullLayout(files, edges, mode).nodes;
 }
 
 export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds, onlyCircularDefault = false, onSelectFile }: DependencyGraphViewProps) {
@@ -133,39 +272,6 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
 
   useEffect(() => { setOnlyCircular(onlyCircularDefault); }, [onlyCircularDefault]);
 
-  // Smooth cursor-centered wheel zoom (non-passive)
-  useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const rect = svg.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const sx = ((e.clientX - rect.left) / rect.width) * CANVAS_W;
-      const sy = ((e.clientY - rect.top) / rect.height) * CANVAS_H;
-      const curZoom = zoomRef.current;
-      const curPan = panRef.current;
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      const nextZoom = clampZoom(curZoom * factor);
-      const wx = (sx - curPan.x) / curZoom;
-      const wy = (sy - curPan.y) / curZoom;
-      setZoom(nextZoom);
-      setPan({ x: sx - wx * nextZoom, y: sy - wy * nextZoom });
-    };
-    svg.addEventListener('wheel', handleWheel, { passive: false });
-    return () => svg.removeEventListener('wheel', handleWheel);
-  }, [snapshot.files.length, langFilter, onlyCircular]);
-
-  const zoomByCenter = (factor: number) => {
-    const nextZoom = clampZoom(zoom * factor);
-    const cx = CANVAS_W / 2;
-    const cy = CANVAS_H / 2;
-    const wx = (cx - pan.x) / zoom;
-    const wy = (cy - pan.y) / zoom;
-    setZoom(nextZoom);
-    setPan({ x: cx - wx * nextZoom, y: cy - wy * nextZoom });
-  };
-
   const filteredFiles = useMemo(() => {
     const circ = new Set<string>();
     for (const g of snapshot.circularGroups) g.cycle.forEach((id) => circ.add(id));
@@ -182,7 +288,48 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
     [snapshot.edges, visibleIds, onlyCircular]
   );
 
-  const basePositions = useMemo(() => computeGraphLayout(filteredFiles, filteredEdges, layoutMode), [filteredFiles, filteredEdges, layoutMode]);
+  const layout = useMemo(() => computeFullLayout(filteredFiles, filteredEdges, layoutMode), [filteredFiles, filteredEdges, layoutMode]);
+  const { nodes: basePositions, columns, canvasW, canvasH } = layout;
+
+  const canvasSizeRef = useRef({ w: canvasW, h: canvasH });
+  useEffect(() => {
+    canvasSizeRef.current = { w: canvasW, h: canvasH };
+  }, [canvasW, canvasH]);
+
+  // Smooth cursor-centered wheel zoom (non-passive)
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const { w, h } = canvasSizeRef.current;
+      const sx = ((e.clientX - rect.left) / rect.width) * w;
+      const sy = ((e.clientY - rect.top) / rect.height) * h;
+      const curZoom = zoomRef.current;
+      const curPan = panRef.current;
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const nextZoom = clampZoom(curZoom * factor);
+      const wx = (sx - curPan.x) / curZoom;
+      const wy = (sy - curPan.y) / curZoom;
+      setZoom(nextZoom);
+      setPan({ x: sx - wx * nextZoom, y: sy - wy * nextZoom });
+    };
+    svg.addEventListener('wheel', handleWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', handleWheel);
+  }, [snapshot.files.length, langFilter, onlyCircular]);
+
+  const zoomByCenter = (factor: number) => {
+    const nextZoom = clampZoom(zoom * factor);
+    const cx = canvasW / 2;
+    const cy = canvasH / 2;
+    const wx = (cx - pan.x) / zoom;
+    const wy = (cy - pan.y) / zoom;
+    setZoom(nextZoom);
+    setPan({ x: cx - wx * nextZoom, y: cy - wy * nextZoom });
+  };
+
   const nodeMap = useMemo(() => {
     const map = new Map<string, PositionedNode>();
     for (const p of basePositions) {
@@ -193,6 +340,7 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   }, [basePositions, dragOverrides]);
 
   const activeFocusId = hoveredId || selectedFileId;
+  const activeColId = activeFocusId ? nodeMap.get(activeFocusId)?.colId || null : null;
   const searchLower = query.trim().toLowerCase();
   const relatedSet = useMemo(() => {
     const set = new Set<string>();
@@ -215,8 +363,8 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   const getSvgScale = () => {
     const rect = svgRef.current?.getBoundingClientRect();
     return {
-      x: rect && rect.width ? CANVAS_W / rect.width : 1,
-      y: rect && rect.height ? CANVAS_H / rect.height : 1,
+      x: rect && rect.width ? canvasW / rect.width : 1,
+      y: rect && rect.height ? canvasH / rect.height : 1,
     };
   };
 
@@ -274,8 +422,8 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center rounded-md bg-slate-100 p-0.5">
-            <button onClick={() => { setLayoutMode('layered'); setDragOverrides({}); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'layered' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>分层视图</button>
-            <button onClick={() => { setLayoutMode('directory'); setDragOverrides({}); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'directory' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>目录分列</button>
+            <button onClick={() => { setLayoutMode('layered'); setDragOverrides({}); setPan({ x: 0, y: 0 }); setZoom(1); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'layered' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>分层视图</button>
+            <button onClick={() => { setLayoutMode('directory'); setDragOverrides({}); setPan({ x: 0, y: 0 }); setZoom(1); }} className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${layoutMode === 'directory' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}>目录分列</button>
           </div>
 
           <div className="flex items-center rounded-md bg-slate-100 p-0.5">
@@ -328,7 +476,7 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
           <div className="relative flex-1 overflow-hidden">
             <svg
               ref={svgRef}
-              viewBox={`0 0 ${CANVAS_W} ${CANVAS_H}`}
+              viewBox={`0 0 ${canvasW} ${canvasH}`}
               preserveAspectRatio="xMidYMid meet"
               className="h-full w-full cursor-grab select-none bg-[#fbfdff] active:cursor-grabbing"
               onPointerDown={handleSvgPointerDown}
@@ -343,8 +491,151 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                 <marker id="arrow-up" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669" /></marker>
                 <marker id="arrow-cycle" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#dc2626" /></marker>
               </defs>
-              <rect width={CANVAS_W} height={CANVAS_H} fill="url(#codelens-grid)" />
+              <rect width={canvasW} height={canvasH} fill="url(#codelens-grid)" />
               <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+                {/* Directory Swimlanes or Architectural Layer Bands */}
+                {columns.map((col, idx) => {
+                  const isColActive = activeColId === col.id;
+                  const nextCol = columns[idx + 1];
+                  return (
+                    <g key={col.id}>
+                      {/* Column / Layer Container */}
+                      <rect
+                        x={col.x}
+                        y={col.y}
+                        width={col.w}
+                        height={col.h}
+                        rx={10}
+                        fill={col.bg}
+                        stroke={isColActive ? col.accent : col.border}
+                        strokeWidth={isColActive ? 1.8 : 1.1}
+                        strokeDasharray={layoutMode === 'layered' ? '5 4' : undefined}
+                        opacity={isColActive ? 1 : 0.96}
+                      />
+
+                      {/* Header Background */}
+                      <rect
+                        x={col.x}
+                        y={col.y}
+                        width={col.w}
+                        height={HEADER_H}
+                        rx={10}
+                        fill={col.headerBg}
+                        stroke={isColActive ? col.accent : col.border}
+                        strokeWidth={isColActive ? 1.6 : 1}
+                      />
+                      {/* Square off bottom corners of header */}
+                      <rect
+                        x={col.x + 1}
+                        y={col.y + HEADER_H - 10}
+                        width={col.w - 2}
+                        height={10}
+                        fill={col.headerBg}
+                      />
+                      {/* Top Accent Stripe */}
+                      <rect
+                        x={col.x + 10}
+                        y={col.y}
+                        width={col.w - 20}
+                        height={3}
+                        rx={1.5}
+                        fill={col.accent}
+                      />
+                      {/* Header Bottom Divider */}
+                      <line
+                        x1={col.x}
+                        y1={col.y + HEADER_H}
+                        x2={col.x + col.w}
+                        y2={col.y + HEADER_H}
+                        stroke={isColActive ? col.accent : col.border}
+                        strokeWidth={1}
+                      />
+
+                      {layoutMode === 'directory' ? (
+                        <>
+                          <title>{col.fullTitle}</title>
+                          {/* Folder Glyph */}
+                          <path
+                            d={`M ${col.x + 12} ${col.y + 15} h 5 l 1.5 2 h 5.5 a 1 1 0 0 1 1 1 v 6 a 1 1 0 0 1 -1 1 h -12 a 1 1 0 0 1 -1 -1 v -8 a 1 1 0 0 1 1 -1 z`}
+                            fill={col.accent}
+                            opacity={0.85}
+                          />
+                          <text
+                            x={col.x + 30}
+                            y={col.y + 24}
+                            fontSize="11.5"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, monospace"
+                            fill="#0f172a"
+                          >
+                            {col.title}
+                          </text>
+                        </>
+                      ) : (
+                        <>
+                          <title>{`${col.badge} · ${col.fullTitle}`}</title>
+                          {/* Layer Badge Pill */}
+                          <rect
+                            x={col.x + 12}
+                            y={col.y + 11}
+                            width={28}
+                            height={18}
+                            rx={4}
+                            fill={col.accent}
+                          />
+                          <text
+                            x={col.x + 26}
+                            y={col.y + 23.5}
+                            textAnchor="middle"
+                            fontSize="10"
+                            fontWeight="700"
+                            fontFamily="JetBrains Mono, monospace"
+                            fill="#ffffff"
+                          >
+                            {col.badge}
+                          </text>
+                          <text
+                            x={col.x + 48}
+                            y={col.y + 24}
+                            fontSize="12"
+                            fontWeight="700"
+                            fontFamily="DM Sans, sans-serif"
+                            fill="#0f172a"
+                          >
+                            {col.title}
+                          </text>
+                        </>
+                      )}
+
+                      {/* Stats Subtitle */}
+                      <text
+                        x={col.x + 12}
+                        y={col.y + 42}
+                        fontSize="10"
+                        fontFamily="DM Sans, sans-serif"
+                        fill="#475569"
+                      >
+                        {col.subtitle}
+                      </text>
+
+                      {/* Flow Chevron between Layers */}
+                      {layoutMode === 'layered' && nextCol && (
+                        <g transform={`translate(${col.x + col.w + COL_GAP / 2}, ${col.y + HEADER_H / 2})`}>
+                          <circle r={9} fill="#ffffff" stroke="#cbd5e1" strokeWidth={1} />
+                          <path
+                            d="M -2 -3.5 L 2 0 L -2 3.5"
+                            fill="none"
+                            stroke="#64748b"
+                            strokeWidth={1.6}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
+
                 {filteredEdges.map((edge) => {
                   const src = nodeMap.get(edge.source);
                   const tgt = nodeMap.get(edge.target);
