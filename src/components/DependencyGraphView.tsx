@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Download, Hand, Maximize2, Move, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
+import { ChevronDown, ChevronUp, Crosshair, Download, GitFork, Hand, Maximize2, Move, RotateCcw, Search, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type { DependencyEdge, FileNode, LanguageType, ProjectSnapshot } from '../types/analysis';
 import { exportSvgElement } from '../utils/exportUtils';
 import { formatBytes, getComplexityColor, LANGUAGE_LABELS } from '../utils/metrics';
@@ -9,6 +9,10 @@ interface DependencyGraphViewProps {
   selectedFileId: string | null;
   recentChangedIds: Set<string>;
   onlyCircularDefault?: boolean;
+  focusRequest?: { fileId: string; nonce: number } | null;
+  highlightGroup?: { label: string; fileIds: string[]; nonce: number } | null;
+  onClearHighlightGroup?: () => void;
+  rightInset?: number;
   onSelectFile: (fileId: string) => void;
 }
 
@@ -319,15 +323,27 @@ export function computeGraphLayout(
   return computeFullLayout(files, edges, mode).nodes;
 }
 
-export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds, onlyCircularDefault = false, onSelectFile }: DependencyGraphViewProps) {
+export function DependencyGraphView({
+  snapshot,
+  selectedFileId,
+  recentChangedIds,
+  onlyCircularDefault = false,
+  focusRequest = null,
+  highlightGroup = null,
+  onClearHighlightGroup,
+  rightInset = 0,
+  onSelectFile,
+}: DependencyGraphViewProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ w: 1200, h: 680 });
   const [layoutMode, setLayoutMode] = useState<'layered' | 'directory'>('layered');
   const [dragMode, setDragMode] = useState<'pan' | 'node'>('pan');
   const [query, setQuery] = useState('');
+  const [searchIdx, setSearchIdx] = useState(0);
   const [langFilter, setLangFilter] = useState<'all' | LanguageType>('all');
   const [onlyCircular, setOnlyCircular] = useState(onlyCircularDefault);
+  const [onlyNeighbors, setOnlyNeighbors] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragOverrides, setDragOverrides] = useState<Record<string, { x: number; y: number }>>({});
@@ -336,28 +352,90 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   const dragMovedRef = useRef(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoveredColId, setHoveredColId] = useState<string | null>(null);
+  const [pulseFileId, setPulseFileId] = useState<string | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const hasMeasuredRef = useRef(false);
   const hasFittedKeyRef = useRef<string>('');
+  const pendingFocusRef = useRef<{ fileId: string; nonce: number } | null>(null);
+  const lastHandledNonceRef = useRef<number>(0);
+  const minimapDraggingRef = useRef(false);
 
   const zoomRef = useRef(zoom);
   const panRef = useRef(pan);
   const viewportRefSize = useRef(viewportSize);
+  const rightInsetRef = useRef(rightInset);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => { panRef.current = pan; }, [pan]);
   useEffect(() => { viewportRefSize.current = viewportSize; }, [viewportSize]);
+  useEffect(() => { rightInsetRef.current = rightInset; }, [rightInset]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => { setOnlyCircular(onlyCircularDefault); }, [onlyCircularDefault]);
+  useEffect(() => {
+    if (!selectedFileId && onlyNeighbors) setOnlyNeighbors(false);
+  }, [selectedFileId, onlyNeighbors]);
+
+  const triggerPulse = useCallback((fileId: string) => {
+    setPulseFileId(fileId);
+    if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => {
+      setPulseFileId((cur) => (cur === fileId ? null : cur));
+    }, 2400);
+  }, []);
+
+  const getUsableViewportWidth = useCallback(() => {
+    const { w: vw } = viewportRefSize.current;
+    const inset = rightInsetRef.current;
+    if (inset > 0 && vw > 640) {
+      return Math.max(320, vw - Math.min(inset, vw - 320));
+    }
+    return vw;
+  }, []);
+
+  const circularIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of snapshot.circularGroups) g.cycle.forEach((id) => set.add(id));
+    return set;
+  }, [snapshot.circularGroups]);
+
+  const highlightSet = useMemo(() => {
+    return new Set<string>(highlightGroup?.fileIds || []);
+  }, [highlightGroup]);
+
+  // Clear restrictive filters when a new highlightGroup arrives from Health view or Inspector
+  const lastHighlightNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!highlightGroup || highlightGroup.nonce === lastHighlightNonceRef.current) return;
+    lastHighlightNonceRef.current = highlightGroup.nonce;
+    if (langFilter !== 'all') setLangFilter('all');
+    if (onlyCircular) setOnlyCircular(false);
+    if (onlyNeighbors) setOnlyNeighbors(false);
+    if (query.trim()) setQuery('');
+  }, [highlightGroup, langFilter, onlyCircular, onlyNeighbors, query]);
 
   const filteredFiles = useMemo(() => {
-    const circ = new Set<string>();
-    for (const g of snapshot.circularGroups) g.cycle.forEach((id) => circ.add(id));
+    const neighborSet = new Set<string>();
+    if (onlyNeighbors && selectedFileId) {
+      neighborSet.add(selectedFileId);
+      for (const e of snapshot.edges) {
+        if (e.source === selectedFileId) neighborSet.add(e.target);
+        if (e.target === selectedFileId) neighborSet.add(e.source);
+      }
+    }
+
     return snapshot.files.filter((f) => {
+      if (onlyNeighbors && selectedFileId && !neighborSet.has(f.id)) return false;
       if (langFilter !== 'all' && f.language !== langFilter) return false;
-      if (onlyCircular && !circ.has(f.id)) return false;
+      if (onlyCircular && !circularIdSet.has(f.id)) return false;
       return true;
     });
-  }, [snapshot.files, snapshot.circularGroups, langFilter, onlyCircular]);
+  }, [snapshot.files, snapshot.edges, circularIdSet, langFilter, onlyCircular, onlyNeighbors, selectedFileId]);
 
   const hasVisibleNodes = filteredFiles.length > 0;
 
@@ -392,8 +470,9 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
   const { nodes: basePositions, columns, canvasW, canvasH } = layout;
 
   const fitBounds = useCallback(
-    (bx: number, by: number, bw: number, bh: number, options?: { padding?: number; maxZoom?: number; alignTop?: boolean }) => {
-      const { w: vw, h: vh } = viewportRefSize.current;
+    (bx: number, by: number, bw: number, bh: number, options?: { padding?: number; maxZoom?: number; alignTop?: boolean; respectInset?: boolean }) => {
+      const { h: vh } = viewportRefSize.current;
+      const vw = options?.respectInset ? getUsableViewportWidth() : viewportRefSize.current.w;
       const pad = options?.padding ?? 24;
       const maxZ = options?.maxZoom ?? 1.0;
       const scaleX = (vw - pad * 2) / Math.max(1, bw);
@@ -406,22 +485,23 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
       setZoom(nextZoom);
       setPan({ x: panX, y: panY });
     },
-    []
+    [getUsableViewportWidth]
   );
 
   const fitAll = useCallback(() => {
-    fitBounds(0, 0, canvasW, canvasH, { padding: 20, maxZoom: 1.05 });
+    fitBounds(0, 0, canvasW, canvasH, { padding: 20, maxZoom: 1.05, respectInset: rightInsetRef.current > 0 });
   }, [canvasW, canvasH, fitBounds]);
 
   // Fit graph automatically when dataset, filter, or layout mode changes (after viewport measurement)
   useEffect(() => {
     if (filteredFiles.length === 0 || !hasMeasuredRef.current) return;
-    const key = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${filteredFiles.length}`;
+    if (pendingFocusRef.current) return;
+    const key = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${onlyNeighbors ? selectedFileId : ''}|${filteredFiles.length}`;
     if (hasFittedKeyRef.current !== key) {
       hasFittedKeyRef.current = key;
       fitAll();
     }
-  }, [snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, filteredFiles.length, viewportSize, fitAll]);
+  }, [snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, viewportSize, fitAll]);
 
   // Smooth cursor-centered wheel zoom (non-passive, exact CSS pixel space)
   useEffect(() => {
@@ -448,40 +528,12 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
 
   const zoomByCenter = (factor: number) => {
     const nextZoom = clampZoom(zoom * factor);
-    const cx = viewportSize.w / 2;
+    const cx = getUsableViewportWidth() / 2;
     const cy = viewportSize.h / 2;
     const wx = (cx - pan.x) / zoom;
     const wy = (cy - pan.y) / zoom;
     setZoom(nextZoom);
     setPan({ x: cx - wx * nextZoom, y: cy - wy * nextZoom });
-  };
-
-  const setExactReadableZoom = () => {
-    const targetZoom = 1.0;
-    const focusNode = selectedFileId ? nodeMap.get(selectedFileId) : null;
-    if (focusNode) {
-      setZoom(targetZoom);
-      setPan({
-        x: viewportSize.w / 2 - (focusNode.x + focusNode.w / 2) * targetZoom,
-        y: viewportSize.h / 2 - (focusNode.y + focusNode.h / 2) * targetZoom,
-      });
-      return;
-    }
-    const cx = viewportSize.w / 2;
-    const cy = viewportSize.h / 2;
-    const wx = (cx - pan.x) / zoom;
-    const wy = (cy - pan.y) / zoom;
-    setZoom(targetZoom);
-    setPan({ x: cx - wx * targetZoom, y: cy - wy * targetZoom });
-  };
-
-  const focusColumn = (col: GraphColumn) => {
-    const readableZoom = clampZoom(Math.min((viewportSize.w - 48) / Math.max(1, col.w), 1.05));
-    const finalZoom = Math.max(readableZoom, 0.85);
-    const panX = (viewportSize.w - col.w * finalZoom) / 2 - col.x * finalZoom;
-    const panY = 24 - col.y * finalZoom;
-    setZoom(finalZoom);
-    setPan({ x: panX, y: panY });
   };
 
   const nodeMap = useMemo(() => {
@@ -493,21 +545,116 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
     return map;
   }, [basePositions, dragOverrides]);
 
+  const focusNodeById = useCallback(
+    (fileId: string, options?: { minZoom?: number; maxZoom?: number; pulse?: boolean }) => {
+      const pos = nodeMap.get(fileId);
+      if (!pos) return false;
+      const minZ = options?.minZoom ?? 1.0;
+      const maxZ = options?.maxZoom ?? 1.35;
+      const nextZoom = clampZoom(Math.min(maxZ, Math.max(zoomRef.current, minZ)));
+      const usableW = getUsableViewportWidth();
+      const { h: vh } = viewportRefSize.current;
+      setZoom(nextZoom);
+      setPan({
+        x: usableW / 2 - (pos.x + pos.w / 2) * nextZoom,
+        y: vh / 2 - (pos.y + pos.h / 2) * nextZoom,
+      });
+      if (options?.pulse !== false) {
+        triggerPulse(fileId);
+      }
+      return true;
+    },
+    [nodeMap, getUsableViewportWidth, triggerPulse]
+  );
+
+  // Receive external focus requests (e.g. from FileInspectorDrawer "在图中定位")
+  useEffect(() => {
+    if (!focusRequest || focusRequest.nonce === lastHandledNonceRef.current) return;
+    lastHandledNonceRef.current = focusRequest.nonce;
+    pendingFocusRef.current = focusRequest;
+
+    // Ensure the target node is not hidden by active filters
+    const targetFile = snapshot.files.find((f) => f.id === focusRequest.fileId);
+    if (targetFile) {
+      if (langFilter !== 'all' && targetFile.language !== langFilter) setLangFilter('all');
+      if (onlyCircular) {
+        const circ = new Set<string>();
+        for (const g of snapshot.circularGroups) g.cycle.forEach((id) => circ.add(id));
+        if (!circ.has(targetFile.id)) setOnlyCircular(false);
+      }
+      if (onlyNeighbors && selectedFileId !== targetFile.id) setOnlyNeighbors(false);
+      if (query.trim() && !targetFile.id.toLowerCase().includes(query.trim().toLowerCase())) setQuery('');
+    }
+  }, [focusRequest, snapshot.files, snapshot.circularGroups, langFilter, onlyCircular, onlyNeighbors, selectedFileId, query]);
+
+  // Execute pending focus request as soon as viewport is measured and node is present
+  useEffect(() => {
+    const req = pendingFocusRef.current;
+    if (!req || !hasMeasuredRef.current) return;
+    if (!nodeMap.has(req.fileId)) return;
+    pendingFocusRef.current = null;
+    // Mark current layout key as fitted so auto-fitAll won't override this focus jump
+    hasFittedKeyRef.current = `${snapshot.projectName}|${snapshot.scannedAt}|${layoutMode}|${langFilter}|${onlyCircular}|${onlyNeighbors ? selectedFileId : ''}|${filteredFiles.length}`;
+    focusNodeById(req.fileId, { minZoom: 1.0, maxZoom: 1.25, pulse: true });
+  }, [nodeMap, viewportSize, snapshot.projectName, snapshot.scannedAt, layoutMode, langFilter, onlyCircular, onlyNeighbors, selectedFileId, filteredFiles.length, focusNodeById]);
+
+  const setExactReadableZoom = () => {
+    const targetZoom = 1.0;
+    if (selectedFileId && nodeMap.has(selectedFileId)) {
+      const pos = nodeMap.get(selectedFileId)!;
+      const usableW = getUsableViewportWidth();
+      setZoom(targetZoom);
+      setPan({
+        x: usableW / 2 - (pos.x + pos.w / 2) * targetZoom,
+        y: viewportSize.h / 2 - (pos.y + pos.h / 2) * targetZoom,
+      });
+      triggerPulse(selectedFileId);
+      return;
+    }
+    const cx = getUsableViewportWidth() / 2;
+    const cy = viewportSize.h / 2;
+    const wx = (cx - pan.x) / zoom;
+    const wy = (cy - pan.y) / zoom;
+    setZoom(targetZoom);
+    setPan({ x: cx - wx * targetZoom, y: cy - wy * targetZoom });
+  };
+
+  const focusColumn = (col: GraphColumn) => {
+    const usableW = getUsableViewportWidth();
+    const readableZoom = clampZoom(Math.min((usableW - 48) / Math.max(1, col.w), 1.05));
+    const finalZoom = Math.max(readableZoom, 0.85);
+    const panX = (usableW - col.w * finalZoom) / 2 - col.x * finalZoom;
+    const panY = 24 - col.y * finalZoom;
+    setZoom(finalZoom);
+    setPan({ x: panX, y: panY });
+  };
+
   const focusSelectedNode = () => {
     if (!selectedFileId) return;
-    const pos = nodeMap.get(selectedFileId);
-    if (!pos) return;
-    const nextZoom = Math.max(zoom, 1.0);
-    setZoom(nextZoom);
-    setPan({
-      x: viewportSize.w / 2 - (pos.x + pos.w / 2) * nextZoom,
-      y: viewportSize.h / 2 - (pos.y + pos.h / 2) * nextZoom,
-    });
+    focusNodeById(selectedFileId, { minZoom: 1.0, maxZoom: 1.25, pulse: true });
   };
 
   const activeFocusId = hoveredId || selectedFileId;
   const activeColId = hoveredColId || (activeFocusId ? nodeMap.get(activeFocusId)?.colId || null : null);
   const searchLower = query.trim().toLowerCase();
+  const matchedIds = useMemo(() => {
+    if (!searchLower) return [];
+    return filteredFiles.filter((f) => f.id.toLowerCase().includes(searchLower)).map((f) => f.id);
+  }, [filteredFiles, searchLower]);
+
+  useEffect(() => {
+    setSearchIdx(0);
+  }, [searchLower]);
+
+  const jumpToSearchMatch = (delta: number) => {
+    if (matchedIds.length === 0) return;
+    const nextIdx = (searchIdx + delta + matchedIds.length) % matchedIds.length;
+    setSearchIdx(nextIdx);
+    const targetId = matchedIds[nextIdx];
+    onSelectFile(targetId);
+    focusNodeById(targetId, { minZoom: 1.0, maxZoom: 1.25, pulse: true });
+  };
+
   const isDenseGraph = filteredEdges.length > 80;
   const relatedSet = useMemo(() => {
     const set = new Set<string>();
@@ -685,15 +832,68 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
             </button>
           </div>
 
-          <div className="relative">
+          <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索高亮节点..." className="w-36 rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none sm:w-40" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  jumpToSearchMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
+              placeholder="搜索并定位节点..."
+              className={`rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none ${
+                searchLower ? 'w-44 pr-16 sm:w-52' : 'w-36 pr-2.5 sm:w-40'
+              }`}
+            />
+            {searchLower && (
+              <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[10px] text-slate-500">
+                <span className="px-0.5 font-mono tabular-nums">
+                  {matchedIds.length === 0 ? '0' : `${(searchIdx % matchedIds.length) + 1}/${matchedIds.length}`}
+                </span>
+                <button
+                  type="button"
+                  disabled={matchedIds.length === 0}
+                  onClick={() => jumpToSearchMatch(-1)}
+                  title="上一个匹配 (Shift+Enter)"
+                  className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-30"
+                >
+                  <ChevronUp className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={matchedIds.length === 0}
+                  onClick={() => jumpToSearchMatch(1)}
+                  title="下一个匹配 (Enter)"
+                  className="rounded p-0.5 hover:bg-slate-200 disabled:opacity-30"
+                >
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+              </div>
+            )}
           </div>
           <select value={langFilter} onChange={(e) => setLangFilter(e.target.value as 'all' | LanguageType)} className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-blue-500 focus:outline-none">
             <option value="all">全部语言</option>
             {availableLangs.map((lang) => <option key={lang} value={lang}>{LANGUAGE_LABELS[lang]}</option>)}
           </select>
           <button onClick={() => setOnlyCircular((v) => !v)} className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${onlyCircular ? 'border-red-300 bg-red-50 text-red-700' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}`}>仅循环依赖 ({snapshot.circularGroups.length})</button>
+          {selectedFileId && (
+            <button
+              onClick={() => setOnlyNeighbors((v) => !v)}
+              title="仅保留当前选中文件及其直接上下游依赖"
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                onlyNeighbors
+                  ? 'border-blue-300 bg-blue-50 text-blue-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <GitFork className="h-3 w-3" />
+              <span>仅看关联</span>
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -711,12 +911,29 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
           {canFocusSelected && (
             <button onClick={focusSelectedNode} title="聚焦并放大当前选中节点" className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 whitespace-nowrap"><Crosshair className="h-3 w-3" />定位</button>
           )}
-          <button onClick={() => { setDragOverrides({}); fitAll(); }} title="重置布局与视角" aria-label="重置视图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><RotateCcw className="h-3.5 w-3.5" /></button>
+          <button onClick={() => { setDragOverrides({}); setOnlyNeighbors(false); fitAll(); }} title="重置布局与视角" aria-label="重置视图" className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"><RotateCcw className="h-3.5 w-3.5" /></button>
           <button onClick={handleExportSvg} className="ml-0.5 inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap"><Download className="h-3.5 w-3.5" />{exportNotice || '导出 SVG'}</button>
         </div>
       </div>
 
       <div className="relative flex min-h-[420px] flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white lg:min-h-0">
+        {highlightGroup && highlightGroup.fileIds.length > 0 && (
+          <div className="absolute left-3 top-3 z-10 flex items-center gap-2 rounded-md border border-rose-200 bg-white/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur-xs">
+            <span className="h-2 w-2 rounded-full bg-rose-500" />
+            <span className="font-medium text-slate-800">
+              当前高亮：{highlightGroup.label}（{highlightGroup.fileIds.length} 个文件）
+            </span>
+            {onClearHighlightGroup && (
+              <button
+                onClick={onClearHighlightGroup}
+                className="ml-1 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              >
+                <X className="h-3 w-3" />
+                清除
+              </button>
+            )}
+          </div>
+        )}
         {filteredFiles.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center text-center text-xs text-slate-500">
             <Maximize2 className="mb-2 h-6 w-6 text-slate-300" />
@@ -897,9 +1114,14 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                 {Array.from(nodeMap.values()).map((pos) => {
                   const { file } = pos;
                   const isSelected = selectedFileId === file.id;
+                  const isPulsing = pulseFileId === file.id;
                   const isMatched = searchLower.length > 0 && file.id.toLowerCase().includes(searchLower);
+                  const isGroupHighlighted = highlightSet.size > 0 && highlightSet.has(file.id);
                   const isRecent = recentChangedIds.has(file.id);
-                  const dimmed = (Boolean(activeFocusId) && !relatedSet.has(file.id)) || (searchLower.length > 0 && !isMatched);
+                  const dimmed =
+                    (Boolean(activeFocusId) && !relatedSet.has(file.id)) ||
+                    (searchLower.length > 0 && !isMatched) ||
+                    (highlightSet.size > 0 && !isGroupHighlighted && !isSelected);
                   return (
                     <g
                       key={file.id}
@@ -921,7 +1143,18 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                       }}
                     >
                       <title>{file.id}</title>
-                      <rect width={pos.w} height={pos.h} rx={7} fill={isSelected ? '#eff6ff' : '#ffffff'} stroke={isSelected ? '#2563eb' : isRecent ? '#f59e0b' : isMatched ? '#2563eb' : '#cbd5e1'} strokeWidth={isSelected || isRecent || isMatched ? 2 : 1} />
+                      {isPulsing && (
+                        <>
+                          <rect x={-6} y={-6} width={pos.w + 12} height={pos.h + 12} rx={11} fill="none" stroke="#2563eb" strokeWidth={2.5} opacity={0.9}>
+                            <animate attributeName="opacity" values="0.95;0.15;0.95" dur="0.8s" repeatCount="3" />
+                            <animate attributeName="stroke-width" values="3;1.5;3" dur="0.8s" repeatCount="3" />
+                          </rect>
+                          <rect x={-10} y={-10} width={pos.w + 20} height={pos.h + 20} rx={14} fill="none" stroke="#60a5fa" strokeWidth={1.5}>
+                            <animate attributeName="opacity" values="0.8;0;0.8" dur="0.8s" repeatCount="3" />
+                          </rect>
+                        </>
+                      )}
+                      <rect width={pos.w} height={pos.h} rx={7} fill={isSelected ? '#eff6ff' : isGroupHighlighted ? '#fff1f2' : '#ffffff'} stroke={isSelected ? '#2563eb' : isGroupHighlighted ? '#e11d48' : isRecent ? '#f59e0b' : isMatched ? '#2563eb' : '#cbd5e1'} strokeWidth={isSelected || isGroupHighlighted || isRecent || isMatched ? 2.2 : 1} />
                       <rect x={8} y={6} width={18} height={3} rx={1.5} fill={getComplexityColor(file.complexity)} />
                       <text x={pos.w - 8} y={12} textAnchor="end" fontSize="9.5" fontFamily="JetBrains Mono, monospace" fill="#64748b">{file.language.toUpperCase()}</text>
                       <text x={8} y={28} fontSize="11.5" fontWeight="600" fontFamily="JetBrains Mono, monospace" fill="#0f172a">{file.name.length > 19 ? `${file.name.slice(0, 18)}…` : file.name}</text>
@@ -931,6 +1164,99 @@ export function DependencyGraphView({ snapshot, selectedFileId, recentChangedIds
                 })}
               </g>
             </svg>
+
+            {/* Interactive Bottom-Left Minimap (always clear of right Inspector Drawer) */}
+            {(filteredFiles.length > 12 || zoom > 0.85) && (() => {
+              const mmW = 168;
+              const mmH = 104;
+              const pad = 6;
+              const scale = Math.min((mmW - pad * 2) / Math.max(1, canvasW), (mmH - pad * 2) / Math.max(1, canvasH));
+              const ox = (mmW - canvasW * scale) / 2;
+              const oy = (mmH - canvasH * scale) / 2;
+              const vpX = ox + (-pan.x / zoom) * scale;
+              const vpY = oy + (-pan.y / zoom) * scale;
+              const vpW = (getUsableViewportWidth() / zoom) * scale;
+              const vpH = (viewportSize.h / zoom) * scale;
+
+              const jumpByMinimap = (e: React.PointerEvent<SVGSVGElement>) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const mx = e.clientX - rect.left;
+                const my = e.clientY - rect.top;
+                const wx = (mx - ox) / scale;
+                const wy = (my - oy) / scale;
+                const usableW = getUsableViewportWidth();
+                setPan({
+                  x: usableW / 2 - wx * zoomRef.current,
+                  y: viewportRefSize.current.h / 2 - wy * zoomRef.current,
+                });
+              };
+
+              return (
+                <div className="absolute bottom-3 left-3 hidden overflow-hidden rounded-md border border-slate-200 bg-white/95 shadow-md backdrop-blur-xs sm:block">
+                  <svg
+                    width={mmW}
+                    height={mmH}
+                    className="block cursor-crosshair select-none"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      minimapDraggingRef.current = true;
+                      jumpByMinimap(e);
+                    }}
+                    onPointerMove={(e) => {
+                      if (!minimapDraggingRef.current) return;
+                      e.stopPropagation();
+                      jumpByMinimap(e);
+                    }}
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      minimapDraggingRef.current = false;
+                    }}
+                  >
+                    <title>点击或拖拽小地图快速跳转视角</title>
+                    {columns.map((col) => (
+                      <rect
+                        key={col.id}
+                        x={ox + col.x * scale}
+                        y={oy + col.y * scale}
+                        width={Math.max(1, col.w * scale)}
+                        height={Math.max(1, col.h * scale)}
+                        rx={1.5}
+                        fill={col.bg}
+                        stroke={col.border}
+                        strokeWidth={0.7}
+                      />
+                    ))}
+                    {Array.from(nodeMap.values()).map((pos) => {
+                      const isSel = selectedFileId === pos.file.id;
+                      const isMatch = searchLower.length > 0 && pos.file.id.toLowerCase().includes(searchLower);
+                      const isGrp = highlightSet.has(pos.file.id);
+                      return (
+                        <rect
+                          key={pos.file.id}
+                          x={ox + pos.x * scale}
+                          y={oy + pos.y * scale}
+                          width={Math.max(2, pos.w * scale)}
+                          height={Math.max(1.5, pos.h * scale)}
+                          fill={isSel ? '#2563eb' : isGrp ? '#e11d48' : isMatch ? '#f59e0b' : circularIdSet.has(pos.file.id) ? '#dc2626' : '#94a3b8'}
+                          opacity={isSel || isGrp || isMatch ? 1 : 0.7}
+                        />
+                      );
+                    })}
+                    <rect
+                      x={vpX}
+                      y={vpY}
+                      width={Math.max(4, vpW)}
+                      height={Math.max(4, vpH)}
+                      fill="rgba(37, 99, 235, 0.08)"
+                      stroke="#2563eb"
+                      strokeWidth={1.2}
+                      rx={1}
+                    />
+                  </svg>
+                </div>
+              );
+            })()}
           </div>
         )}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-600">

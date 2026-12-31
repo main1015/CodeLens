@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, FileCode2, GripVertical, Network, Sparkles, X } from 'lucide-react';
-import type { FileNode, FunctionSymbol, ProjectSnapshot } from '../types/analysis';
+import { ArrowDownLeft, ArrowUpRight, Check, Copy, FileCode2, GripVertical, Network, Radar, ShieldAlert, Sparkles, X } from 'lucide-react';
+import type { FileNode, FunctionSymbol, HealthFinding, ProjectSnapshot } from '../types/analysis';
+import { HEALTH_CATEGORY_LABELS, HEALTH_SEVERITY_LABELS } from '../utils/healthAnalyzer';
 import {
-  formatBytes, FUNCTION_KIND_LABELS, getComplexityColor, getComplexityLabel, getComplexityLevel, LANGUAGE_LABELS,
+  formatBytes, FUNCTION_KIND_LABELS, getComplexityColor, getComplexityLabel, getComplexityLevel, getImpactedDownstream, LANGUAGE_LABELS,
 } from '../utils/metrics';
 import { CodePreview } from './CodePreview';
 
@@ -10,12 +11,15 @@ interface FileInspectorDrawerProps {
   file: FileNode | null;
   snapshot: ProjectSnapshot;
   agentConnected: boolean;
+  healthFindings?: HealthFinding[];
   onClose: () => void;
   onSelectFile: (fileId: string) => void;
   onFocusInGraph: (fileId: string) => void;
+  onHighlightImpact?: (fileId: string, impactedIds: string[]) => void;
   onExplainFile: (file: FileNode) => void;
   onExplainFunction: (fn: FunctionSymbol) => void;
   onRequestSnippet: (fileId: string) => void;
+  onWidthChange?: (width: number) => void;
 }
 
 const MIN_DRAWER_WIDTH = 360;
@@ -29,9 +33,10 @@ function clampWidth(w: number): number {
 }
 
 export function FileInspectorDrawer({
-  file, snapshot, agentConnected, onClose, onSelectFile, onFocusInGraph, onExplainFile, onExplainFunction, onRequestSnippet,
+  file, snapshot, agentConnected, healthFindings = [], onClose, onSelectFile, onFocusInGraph, onHighlightImpact, onExplainFile, onExplainFunction, onRequestSnippet, onWidthChange,
 }: FileInspectorDrawerProps) {
   const [activeTab, setActiveTab] = useState<'functions' | 'deps' | 'code'>('functions');
+  const [copiedPath, setCopiedPath] = useState(false);
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(STORAGE_KEY));
@@ -88,10 +93,24 @@ export function FileInspectorDrawer({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  useEffect(() => {
+    onWidthChange?.(drawerWidth);
+  }, [drawerWidth, onWidthChange]);
+
+  const handleCopyPath = () => {
+    if (!file) return;
+    navigator.clipboard?.writeText(file.id).then(() => {
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1600);
+    }).catch(() => {});
+  };
+
   if (!file) return null;
 
   const upstream = snapshot.edges.filter((e) => e.target === file.id);
   const downstream = snapshot.edges.filter((e) => e.source === file.id);
+  const impactedIds = getImpactedDownstream(file.id, snapshot.edges);
+  const fileFindings = healthFindings.filter((f) => f.fileId === file.id);
   const level = getComplexityLevel(file.complexity);
 
   return (
@@ -140,7 +159,17 @@ export function FileInspectorDrawer({
         <div className="min-w-0">
           <div className="text-[11px] font-medium text-slate-500">{LANGUAGE_LABELS[file.language]} · {file.dir}</div>
           <h3 className="mt-0.5 truncate font-mono text-sm font-semibold text-slate-900">{file.name}</h3>
-          <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">{file.id}</p>
+          <div className="mt-0.5 flex items-center gap-1.5 min-w-0">
+            <p className="truncate font-mono text-[11px] text-slate-400">{file.id}</p>
+            <button
+              onClick={handleCopyPath}
+              title={copiedPath ? '已复制路径' : '复制文件路径'}
+              aria-label="复制文件路径"
+              className="shrink-0 rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              {copiedPath ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+            </button>
+          </div>
         </div>
         <button onClick={onClose} aria-label="关闭检查器" className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
       </div>
@@ -190,6 +219,73 @@ export function FileInspectorDrawer({
         )}
         {activeTab === 'deps' && (
           <div className="space-y-5">
+            {/* Blast Radius / Transitive Impact */}
+            <div className="rounded-md border border-amber-200 bg-amber-50/50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                  <Radar className="h-3.5 w-3.5 text-amber-600" />
+                  <span>改动影响面（爆炸半径）</span>
+                </div>
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 tabular-nums">
+                  波及 {impactedIds.length} 个文件
+                </span>
+              </div>
+              {impactedIds.length === 0 ? (
+                <p className="mt-1.5 text-[11px] text-amber-800/80">无传递上游调用方，改动通常仅影响当前文件。</p>
+              ) : (
+                <>
+                  <p className="mt-1 text-[11px] text-amber-800/90">
+                    修改此文件可能直接或间接影响以下上游调用链：
+                  </p>
+                  <div className="mt-2 flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                    {impactedIds.slice(0, 24).map((id) => (
+                      <button
+                        key={id}
+                        onClick={() => onSelectFile(id)}
+                        className="rounded border border-amber-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700 hover:border-blue-300 hover:text-blue-700"
+                      >
+                        {id}
+                      </button>
+                    ))}
+                    {impactedIds.length > 24 && (
+                      <span className="px-1 py-0.5 text-[10px] text-amber-700">+{impactedIds.length - 24} 个</span>
+                    )}
+                  </div>
+                  {onHighlightImpact && (
+                    <button
+                      onClick={() => onHighlightImpact(file.id, impactedIds)}
+                      className="mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70"
+                    >
+                      <Network className="h-3.5 w-3.5" />
+                      在关系图中高亮影响面
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+
+            {fileFindings.length > 0 && (
+              <div>
+                <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <ShieldAlert className="h-3.5 w-3.5 text-red-500" />
+                  <span>本文件体检问题 ({fileFindings.length})</span>
+                </div>
+                <div className="space-y-1.5">
+                  {fileFindings.slice(0, 8).map((item) => (
+                    <div key={item.id} className="rounded border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-800">{HEALTH_CATEGORY_LABELS[item.category]} · {item.message}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-slate-400">L{item.line} · {HEALTH_SEVERITY_LABELS[item.severity]}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {fileFindings.length > 8 && (
+                    <div className="text-[10px] text-slate-400">其余 {fileFindings.length - 8} 项请在「代码体检」中查看。</div>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div>
               <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-800"><ArrowDownLeft className="h-3.5 w-3.5 text-slate-400" />被以下文件引用 ({upstream.length})</div>
               {upstream.length === 0 ? <p className="text-xs text-slate-400">无内部文件引用（可能为入口文件或孤立模块）。</p> : (

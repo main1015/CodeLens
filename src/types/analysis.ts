@@ -15,6 +15,7 @@ export type ViewRoute =
   | 'overview'
   | 'graph'
   | 'heatmap'
+  | 'health'
   | 'files'
   | 'changes'
   | 'agent'
@@ -63,6 +64,8 @@ export interface FileNode {
   externalImports: string[];
   lastModified: number;
   snippet?: string;
+  gitCommits?: number;
+  lastAuthor?: string;
 }
 
 export type EdgeImportKind = 'esm' | 'cjs' | 'python' | 'dynamic';
@@ -97,6 +100,67 @@ export interface ProjectSummary {
   lowRiskCount: number;
 }
 
+export type HealthSeverity = 'critical' | 'high' | 'medium' | 'low';
+
+export type HealthCategory =
+  | 'secret'
+  | 'hardcode'
+  | 'swallowed_error'
+  | 'todo'
+  | 'debug'
+  | 'type_escape'
+  | 'smell';
+
+export interface HealthFinding {
+  id: string;
+  category: HealthCategory;
+  severity: HealthSeverity;
+  fileId: string;
+  line: number;
+  rule: string;
+  message: string;
+  snippet?: string;
+  suggestion: string;
+}
+
+export interface DuplicateOccurrence {
+  fileId: string;
+  name: string;
+  startLine: number;
+  endLine: number;
+  lineCount: number;
+  preview: string;
+}
+
+export interface DuplicateGroup {
+  id: string;
+  similarity: number;
+  lineCount: number;
+  tokenCount: number;
+  occurrences: DuplicateOccurrence[];
+}
+
+export interface GitHotspot {
+  fileId: string;
+  commits: number;
+  authors: string[];
+  lastCommitAt: number;
+}
+
+export interface GitCoChange {
+  fileA: string;
+  fileB: string;
+  count: number;
+}
+
+export interface GitSummary {
+  available: boolean;
+  branch?: string;
+  rangeLabel?: string;
+  hotspots: GitHotspot[];
+  coChanges: GitCoChange[];
+}
+
 export interface ProjectSnapshot {
   projectName: string;
   rootPath: string;
@@ -106,6 +170,10 @@ export interface ProjectSnapshot {
   edges: DependencyEdge[];
   circularGroups: CircularGroup[];
   summary: ProjectSummary;
+  healthFindings?: HealthFinding[];
+  duplicateGroups?: DuplicateGroup[];
+  gitStats?: GitSummary;
+  codeScanAvailable?: boolean;
 }
 
 export type FileChangeType = 'added' | 'modified' | 'removed';
@@ -122,7 +190,7 @@ export interface FileChangeEvent {
   impactedFiles: string[];
 }
 
-export type ExplainMode = 'file' | 'function' | 'cycle' | 'architecture';
+export type ExplainMode = 'file' | 'function' | 'cycle' | 'architecture' | 'duplicate' | 'health';
 
 export type AiProviderType = 'gemini' | 'ollama' | 'openai_compatible';
 
@@ -192,5 +260,19 @@ export interface ExplainRequestPayload {
     }>;
     circularGroups: string[][];
     directories: Array<{ dir: string; files: number; codeLines: number; avgComplexity: number }>;
+  };
+  duplicate?: {
+    similarity: number;
+    lineCount: number;
+    occurrences: Array<{ fileId: string; name: string; startLine: number; endLine: number; preview: string }>;
+  };
+  health?: {
+    healthScore: number;
+    shishanTop: Array<{ id: string; score: number; grade: string; reasons: string[] }>;
+    findingsSummary: Array<{ category: string; count: number; topSample?: string }>;
+    duplicateCount: number;
+    orphanCount: number;
+    violationCount: number;
+    circularCount: number;
   };
 }

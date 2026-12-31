@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { URL } from 'node:url';
 
 const args = parseArgs(process.argv.slice(2));
@@ -297,6 +298,240 @@ function detectCircular(files, edges) {
   return { groups, circularIds };
 }
 
+function scanSourceIssues(fileId, content, lang) {
+  const lines = content.split(/\r?\n/);
+  const findings = [];
+  const push = (category, severity, line, rule, message, snippet, suggestion) => {
+    if (findings.length >= 25) return;
+    findings.push({
+      id: `${fileId}:${line}:${rule}:${findings.length}`,
+      category, severity, fileId, line, rule, message,
+      snippet: String(snippet || '').trim().slice(0, 140),
+      suggestion,
+    });
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    if (/AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}/.test(raw)) {
+      push('secret', 'critical', i + 1, 'hardcoded-token', '疑似硬编码密钥或私钥凭证', raw, '立即吊销并迁移至环境变量或密钥管理服务。');
+      continue;
+    }
+    if (/(?:password|passwd|secret|api_?key|access_?token|private_?key)\s*[:=]\s*['"`][^'"`\s]{6,}['"`]/i.test(raw) && !/process\.env|os\.environ|getenv|example|placeholder|your[_-]/i.test(raw)) {
+      push('secret', 'critical', i + 1, 'hardcoded-secret', '疑似硬编码密码 / Token / API Key', raw, '改用环境变量（.env）并在运行时注入。');
+      continue;
+    }
+    const urlMatch = raw.match(/https?:\/\/(?!(?:localhost|127\.0\.0\.1|example\.com|w3\.org))[^\s'"`)]+/i);
+    if (urlMatch && !trimmed.startsWith('//') && !trimmed.startsWith('#') && !trimmed.startsWith('*')) {
+      push('hardcode', 'medium', i + 1, 'hardcoded-url', `硬编码外部地址：${urlMatch[0].slice(0, 48)}`, raw, '抽离到统一配置文件或环境变量中，便于多环境切换。');
+    } else if (/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b/.test(raw) && !/127\.0\.0\.1|0\.0\.0\.0/.test(raw) && !trimmed.startsWith('//') && !trimmed.startsWith('#')) {
+      push('hardcode', 'high', i + 1, 'hardcoded-ip', '硬编码 IP 地址（或端口）', raw, '移入配置文件或服务发现环境变量。');
+    } else if (!trimmed.startsWith('//') && !trimmed.startsWith('#') && /['"`]\s*(?:SELECT|INSERT|UPDATE|DELETE)\s+.+(?:FROM|INTO|SET)\s+/i.test(raw)) {
+      push('hardcode', 'medium', i + 1, 'raw-sql', '代码中内联拼接原始 SQL', raw, '使用参数化查询 / ORM，避免硬编码与 SQL 注入风险。');
+    }
+    if (!trimmed.startsWith('//') && !trimmed.startsWith('#') && !trimmed.startsWith('import ') && !trimmed.startsWith('export ') && !/^(?:const|let|var|[A-Z_]{3,})/.test(trimmed)) {
+      const magic = raw.match(/(?:===|!==|==|!=|>=|<=|>|<|\*)\s*(\d+(?:\.\d+)?)\b/);
+      if (magic) {
+        const val = Number(magic[1]);
+        if (![0, 1, 2, 10, 100, 1000].includes(val) && (val >= 3 || !Number.isInteger(val))) {
+          push('hardcode', 'low', i + 1, 'magic-number', `疑似魔法数字 ${magic[1]}`, raw, '提取为具名常量（如 TAX_RATE、MAX_RETRY）。');
+        }
+      }
+    }
+    const todoMatch = raw.match(/\b(TODO|FIXME|HACK|XXX)\b[:\s-]*(.*)/);
+    if (todoMatch) {
+      const sev = (todoMatch[1] === 'FIXME' || todoMatch[1] === 'HACK') ? 'medium' : 'low';
+      push('todo', sev, i + 1, todoMatch[1].toLowerCase(), `${todoMatch[1]}：${todoMatch[2].trim().slice(0, 60) || '待处理技术债'}`, raw, '评估是否需创建 Issue 跟进或在重构时一并清理。');
+    }
+    if (lang === 'py') {
+      if (/^\s*except\b.*:\s*pass\b/.test(raw) || (/^\s*except\b.*:\s*$/.test(raw) && /^\s*pass\s*$/.test(lines[i + 1] || ''))) {
+        push('swallowed_error', 'high', i + 1, 'silent-except', '异常被 except ... pass 静默吞噬', raw, '至少记录错误日志或仅捕获特定异常并上抛。');
+      }
+      if (/^\s*print\s*\(/.test(raw)) {
+        push('debug', 'low', i + 1, 'print-leftover', '残留 print 调试输出', raw, '替换为结构化 logger（如 logging.info）。');
+      }
+      if (/#\s*type:\s*ignore/.test(raw)) {
+        push('type_escape', 'low', i + 1, 'type-ignore', '使用 # type: ignore 跳过类型检查', raw, '补全准确的类型注解。');
+      }
+    } else {
+      if (/catch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(raw) || (/catch\s*(?:\([^)]*\))?\s*\{\s*$/.test(raw) && /^\s*\}\s*$/.test(lines[i + 1] || ''))) {
+        push('swallowed_error', 'high', i + 1, 'empty-catch', '空 catch 块静默吞噬异常', raw, '记录异常信息或向调用方返回明确错误状态。');
+      }
+      if (/\bconsole\.(?:log|debug)\s*\(/.test(raw) && !trimmed.startsWith('//')) {
+        push('debug', 'low', i + 1, 'console-log', '残留 console.log / debug 输出', raw, '移除或改用统一日志工具。');
+      }
+      if ((/:\s*any\b|\bas\s+any\b/.test(raw) || /@ts-ignore|@ts-nocheck/.test(raw)) && !trimmed.startsWith('//')) {
+        push('type_escape', 'medium', i + 1, 'ts-any', '使用 any / @ts-ignore 绕过类型检查', raw, '替换为具体接口类型或 unknown + 类型守卫。');
+      }
+    }
+  }
+  return findings;
+}
+
+function normalizeCodeLine(line, lang) {
+  let s = line.trim();
+  if (!s) return '';
+  if (lang === 'py' && s.startsWith('#')) return '';
+  if (lang !== 'py' && (s.startsWith('//') || s.startsWith('/*') || s.startsWith('*'))) return '';
+  if (/^(?:import|from|export\s+\{)\b/.test(s)) return '';
+  s = s.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '$STR').replace(/\b\d+(?:\.\d+)?\b/g, '$NUM').replace(/\s+/g, ' ');
+  return s.length >= 6 ? s : '';
+}
+
+function detectDuplicates(analyzedItems) {
+  const blocks = [];
+  const WIN = 6;
+  for (const item of analyzedItems) {
+    const rawLines = item.content.split(/\r?\n/);
+    if (rawLines.length > 2500) continue;
+    const normPairs = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const norm = normalizeCodeLine(rawLines[i], item.node.language);
+      if (norm) normPairs.push({ lineNo: i + 1, norm, raw: rawLines[i] });
+    }
+    if (normPairs.length < WIN) continue;
+    for (let i = 0; i <= normPairs.length - WIN; i += 3) {
+      const slice = normPairs.slice(i, i + Math.min(8, normPairs.length - i));
+      const normLines = slice.map((x) => x.norm);
+      const shingles = new Set();
+      for (let k = 0; k < normLines.length - 1; k++) {
+        shingles.add(`${normLines[k]}|${normLines[k + 1]}`);
+      }
+      if (shingles.size < 4) continue;
+      blocks.push({
+        fileId: item.node.id, name: item.node.name,
+        startLine: slice[0].lineNo, endLine: slice[slice.length - 1].lineNo,
+        normLines, rawLines: slice.map((x) => x.raw), shingles,
+      });
+      if (blocks.length >= 1600) break;
+    }
+    if (blocks.length >= 1600) break;
+  }
+
+  // Build inverted index on shingles to keep matching fast even on large repos
+  const inv = new Map();
+  blocks.forEach((b, idx) => {
+    for (const sh of b.shingles) {
+      let arr = inv.get(sh);
+      if (!arr) { arr = []; inv.set(sh, arr); }
+      if (arr.length < 40) arr.push(idx);
+    }
+  });
+
+  const groups = [];
+  const usedPairs = new Set();
+  for (let i = 0; i < blocks.length && groups.length < 40; i++) {
+    const a = blocks[i];
+    const counts = new Map();
+    for (const sh of a.shingles) {
+      const list = inv.get(sh);
+      if (!list) continue;
+      for (const j of list) {
+        if (j <= i) continue;
+        counts.set(j, (counts.get(j) || 0) + 1);
+      }
+    }
+    for (const [j, inter] of counts.entries()) {
+      const b = blocks[j];
+      if (a.fileId === b.fileId && Math.abs(a.startLine - b.startLine) < 8) continue;
+      const pairKey = `${a.fileId}|${b.fileId}`;
+      if (usedPairs.has(pairKey)) continue;
+      const union = a.shingles.size + b.shingles.size - inter;
+      const sim = union > 0 ? inter / union : 0;
+      if (sim >= 0.58) {
+        usedPairs.add(pairKey);
+        groups.push({
+          id: `dup-${groups.length + 1}`,
+          similarity: Math.round(sim * 100),
+          lineCount: Math.max(a.endLine - a.startLine + 1, b.endLine - b.startLine + 1),
+          tokenCount: a.normLines.join(' ').split(/\s+/).length,
+          occurrences: [
+            { fileId: a.fileId, name: a.name, startLine: a.startLine, endLine: a.endLine, lineCount: a.endLine - a.startLine + 1, preview: a.rawLines.join('\n').slice(0, 600) },
+            { fileId: b.fileId, name: b.name, startLine: b.startLine, endLine: b.endLine, lineCount: b.endLine - b.startLine + 1, preview: b.rawLines.join('\n').slice(0, 600) },
+          ],
+        });
+        if (groups.length >= 40) break;
+      }
+    }
+  }
+  return groups.sort((x, y) => y.similarity - x.similarity).slice(0, 30);
+}
+
+let cachedGitStats = null;
+let cachedGitAt = 0;
+
+function collectGitStats(allIds) {
+  if (cachedGitStats && Date.now() - cachedGitAt < 60000) return cachedGitStats;
+  try {
+    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: TARGET_DIR, timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim();
+    const rawLog = execFileSync(
+      'git',
+      ['log', '-n', '200', '--since=90 days ago', '--name-only', '--pretty=format:__CL__%ct|%an'],
+      { cwd: TARGET_DIR, timeout: 5000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
+    ).toString('utf8');
+
+    const fileMap = new Map();
+    const coMap = new Map();
+    let curTime = 0, curAuthor = '', curFiles = [];
+
+    const flushCommit = () => {
+      const uniq = Array.from(new Set(curFiles)).filter((f) => allIds.has(f));
+      for (const f of uniq) {
+        let stat = fileMap.get(f);
+        if (!stat) { stat = { fileId: f, commits: 0, authors: new Set(), lastCommitAt: 0 }; fileMap.set(f, stat); }
+        stat.commits++;
+        if (curAuthor) stat.authors.add(curAuthor);
+        if (curTime > stat.lastCommitAt) stat.lastCommitAt = curTime;
+      }
+      if (uniq.length >= 2 && uniq.length <= 15) {
+        for (let i = 0; i < uniq.length; i++) {
+          for (let j = i + 1; j < uniq.length; j++) {
+            const pair = uniq[i] < uniq[j] ? [uniq[i], uniq[j]] : [uniq[j], uniq[i]];
+            const key = `${pair[0]}|||${pair[1]}`;
+            coMap.set(key, (coMap.get(key) || 0) + 1);
+          }
+        }
+      }
+    };
+
+    for (const rawLine of rawLog.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('__CL__')) {
+        flushCommit();
+        const meta = line.slice(6).split('|');
+        curTime = Number(meta[0] || 0) * 1000;
+        curAuthor = meta[1] || '';
+        curFiles = [];
+      } else {
+        curFiles.push(toPosix(line));
+      }
+    }
+    flushCommit();
+
+    const hotspots = Array.from(fileMap.values())
+      .map((s) => ({ fileId: s.fileId, commits: s.commits, authors: Array.from(s.authors).slice(0, 5), lastCommitAt: s.lastCommitAt }))
+      .sort((a, b) => b.commits - a.commits)
+      .slice(0, 30);
+
+    const coChanges = Array.from(coMap.entries())
+      .filter(([, count]) => count >= 2)
+      .map(([key, count]) => { const [fileA, fileB] = key.split('|||'); return { fileA, fileB, count }; })
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 20);
+
+    cachedGitStats = { available: true, branch, rangeLabel: '近 90 天（最多 200 次提交）', hotspots, coChanges };
+    cachedGitAt = Date.now();
+    return cachedGitStats;
+  } catch {
+    cachedGitStats = { available: false, hotspots: [], coChanges: [] };
+    cachedGitAt = Date.now();
+    return cachedGitStats;
+  }
+}
+
 function buildSnapshot(churnMap) {
   const scanStartedAt = Date.now();
   const analyzed = walkFiles(TARGET_DIR).map((fp) => {
@@ -310,6 +545,7 @@ function buildSnapshot(churnMap) {
     const maxFunctionComplexity = parsed.functions.reduce((m, f) => Math.max(m, f.complexity), 1);
     const nestingDepth = calcMaxNesting(content, lang);
     const maintainability = Math.max(10, Math.min(100, Math.round(100 - complexity * 1.15 - Math.log(Math.max(1, codeLines)) * 3.8 - nestingDepth * 2.2)));
+    const fileFindings = scanSourceIssues(rel, content, lang);
     return {
       node: {
         id: rel, name: path.basename(rel), dir: path.posix.dirname(rel) === '.' ? '(root)' : path.posix.dirname(rel),
@@ -318,10 +554,31 @@ function buildSnapshot(churnMap) {
         functions: parsed.functions, exports: parsed.exports, externalImports: parsed.externalImports.slice(0, 12), lastModified: stat.mtimeMs,
       },
       rawImports: parsed.internalImports,
+      content,
+      fileFindings,
     };
   });
   const files = analyzed.map((a) => a.node);
   const allIds = new Set(files.map((f) => f.id));
+  const gitStats = collectGitStats(allIds);
+  if (gitStats.available) {
+    const gMap = new Map(gitStats.hotspots.map((h) => [h.fileId, h]));
+    for (const f of files) {
+      const gh = gMap.get(f.id);
+      if (gh) {
+        f.gitCommits = gh.commits;
+        f.lastAuthor = gh.authors[0];
+        f.churnCount = Math.max(f.churnCount, gh.commits);
+      }
+    }
+  }
+  const sevRank = { critical: 0, high: 1, medium: 2, low: 3 };
+  const healthFindings = analyzed
+    .flatMap((a) => a.fileFindings)
+    .sort((a, b) => sevRank[a.severity] - sevRank[b.severity])
+    .slice(0, 400);
+  const duplicateGroups = detectDuplicates(analyzed);
+
   const edges = [], edgeKeys = new Set();
   for (const item of analyzed) {
     for (const imp of item.rawImports) {
@@ -349,6 +606,7 @@ function buildSnapshot(churnMap) {
   lastScanMs = Date.now() - scanStartedAt;
   return {
     projectName: path.basename(TARGET_DIR), rootPath: TARGET_DIR, scannedAt: Date.now(), source: 'agent', files, edges, circularGroups: groups,
+    healthFindings, duplicateGroups, gitStats, codeScanAvailable: true,
     summary: { fileCount: files.length, totalBytes, totalLines, totalCodeLines, totalFunctions, avgComplexity: files.length ? Number((complexitySum / files.length).toFixed(1)) : 0, maxComplexity, circularCount: groups.length, languageCounts, languageBytes, highRiskCount: high, mediumRiskCount: med, lowRiskCount: low },
   };
 }
@@ -418,6 +676,9 @@ const server = http.createServer((req, res) => {
     functions: currentSnapshot.summary.totalFunctions,
     edges: currentSnapshot.edges.length,
     circularGroups: currentSnapshot.summary.circularCount,
+    healthFindings: (currentSnapshot.healthFindings || []).length,
+    duplicateGroups: (currentSnapshot.duplicateGroups || []).length,
+    gitAvailable: Boolean(currentSnapshot.gitStats?.available),
     websocket: `ws://${HOST}:${PORT}`,
     hint: '这是本地分析 Agent 的 WebSocket/健康检查端口，不是 Web 界面。请在另一个终端运行 bash start.sh，然后打开 http://localhost:3000 连接此地址。',
   }));
@@ -557,6 +818,7 @@ server.listen(PORT, HOST, () => {
   log('SCAN', `  代码规模: ${formatBytes(s.totalBytes)} | 总行数 ${s.totalLines} | 代码行 ${s.totalCodeLines}`);
   log('SCAN', `  结构指标: ${s.totalFunctions} 个函数 | ${currentSnapshot.edges.length} 条依赖边 | 平均复杂度 ${s.avgComplexity} (最高 ${s.maxComplexity})`);
   log('SCAN', `  风险分布: 高 ${s.highRiskCount} / 中 ${s.mediumRiskCount} / 低 ${s.lowRiskCount} | 循环依赖 ${s.circularCount} 组`);
+  log('HEALTH', `体检扫描: 隐患 ${(currentSnapshot.healthFindings || []).length} 项 | 相似代码 ${(currentSnapshot.duplicateGroups || []).length} 组 | Git 热点 ${currentSnapshot.gitStats?.available ? currentSnapshot.gitStats.hotspots.length + ' 文件 (' + (currentSnapshot.gitStats.branch || 'HEAD') + ')' : '非 Git 仓库'}`);
   console.log('------------------------------------------------------------');
   log('READY', `WebSocket 地址: ${wsUrl}`);
   log('READY', `健康检查接口:   http://${HOST}:${PORT}`);

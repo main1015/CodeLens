@@ -233,6 +233,53 @@ ${(arch.circularGroups || []).map((g: string[]) => `  * ${g.join(' <-> ')}`).joi
     return { system, prompt };
   }
 
+  if (mode === 'duplicate' && body.duplicate) {
+    const dup = body.duplicate;
+    const occText = (dup.occurrences || [])
+      .map(
+        (o: any, i: number) =>
+          `片段 ${i + 1}：${o.fileId} (L${o.startLine}-L${o.endLine})\n\`\`\`\n${String(o.preview || '').slice(0, 1500)}\n\`\`\``
+      )
+      .join('\n\n');
+    const prompt = `请针对项目「${projectName}」中检测到的一组高度相似代码片段，给出可落地的抽离与重构方案：
+- 相似度：${dup.similarity}%
+- 约 ${dup.lineCount} 行
+
+${occText}
+
+请按以下结构输出：
+### 重复核心逻辑
+### 公共抽象方案（函数签名 / 参数化设计 / 建议放置路径）
+### 迁移步骤与注意事项`;
+    return { system, prompt };
+  }
+
+  if (mode === 'health' && body.health) {
+    const h = body.health;
+    const shishanLines = (h.shishanTop || [])
+      .map((s: any, i: number) => `  ${i + 1}. ${s.id} (屎山指数 ${s.score}, 等级 ${s.grade}) — ${(s.reasons || []).join('、')}`)
+      .join('\n');
+    const findingLines = (h.findingsSummary || [])
+      .map((f: any) => `  * ${f.category}: ${f.count} 项${f.topSample ? `（示例：${f.topSample}）` : ''}`)
+      .join('\n');
+    const prompt = `请基于以下静态体检数据，为项目「${projectName}」制定一份克制、可落地的代码整改优先级计划：
+- 综合健康评分：${h.healthScore} / 100
+- 相似代码片段组数：${h.duplicateCount}
+- 孤立文件数：${h.orphanCount}
+- 越层/反向依赖数：${h.violationCount}
+- 循环依赖环路数：${h.circularCount}
+- 屎山代码 Top 文件：
+${shishanLines || '  无显著高风险文件'}
+- 硬编码与坏味道分类汇总：
+${findingLines || '  未检测到明显问题'}
+
+请按以下结构输出：
+### 整体健康评估
+### 优先整改清单（按 P0 安全/阻断、P1 高维护成本、P2 清理优化分档）
+### 风险与防回退建议`;
+    return { system, prompt };
+  }
+
   return {
     system,
     prompt: `请用中文简要介绍项目「${projectName}」的代码分析视角与关注重点。`,

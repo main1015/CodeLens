@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
+  ShieldAlert,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import type {
   AgentConnectionState,
   AiConfig,
   CircularGroup,
+  DuplicateGroup,
   ExplainRequestPayload,
   FileChangeEvent,
   FileNode,
@@ -29,6 +31,7 @@ import { getImpactedDownstream, recomputeSnapshot } from './utils/metrics';
 import { OverviewView } from './components/OverviewView';
 import { DependencyGraphView } from './components/DependencyGraphView';
 import { ComplexityHeatmapView } from './components/ComplexityHeatmapView';
+import { CodeHealthView } from './components/CodeHealthView';
 import { FilesTableView } from './components/FilesTableView';
 import { LiveChangesView } from './components/LiveChangesView';
 import { AgentSetupView } from './components/AgentSetupView';
@@ -42,6 +45,7 @@ const NAV_ITEMS: Array<{ key: ViewRoute; label: string; icon: typeof LayoutDashb
   { key: 'overview', label: '概览总览', icon: LayoutDashboard },
   { key: 'graph', label: '依赖关系图', icon: Network },
   { key: 'heatmap', label: '复杂度热力图', icon: Flame },
+  { key: 'health', label: '代码体检', icon: ShieldAlert },
   { key: 'files', label: '文件与函数', icon: FileCode2 },
   { key: 'changes', label: '实时变动', icon: Activity },
   { key: 'agent', label: '本地 Agent', icon: Plug },
@@ -52,6 +56,7 @@ const VIEW_TITLES: Record<ViewRoute, string> = {
   overview: '概览总览',
   graph: '依赖关系图',
   heatmap: '复杂度热力图',
+  health: '代码体检与坏味道扫描',
   files: '文件与函数明细',
   changes: '实时文件变动',
   agent: '本地 Agent 接入',
@@ -84,6 +89,9 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<ProjectSnapshot>(DEMO_SNAPSHOT);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [onlyCircularGraph, setOnlyCircularGraph] = useState(false);
+  const [graphFocusRequest, setGraphFocusRequest] = useState<{ fileId: string; nonce: number } | null>(null);
+  const [graphHighlightGroup, setGraphHighlightGroup] = useState<{ label: string; fileIds: string[]; nonce: number } | null>(null);
+  const [inspectorWidth, setInspectorWidth] = useState(480);
   const [exportModalOpen, setExportModalOpen] = useState(false);
 
   // Real-time Agent state
@@ -192,18 +200,25 @@ export default function App() {
           const data = JSON.parse(String(message.data || '{}'));
           if (data.type === 'snapshot:init' && data.payload?.files) {
             const incoming = data.payload as ProjectSnapshot;
-            setSnapshot(
-              recomputeSnapshot(
-                {
-                  projectName: incoming.projectName || 'local-project',
-                  rootPath: incoming.rootPath || trimmedUrl,
-                  scannedAt: incoming.scannedAt || Date.now(),
-                  source: 'agent',
-                },
-                incoming.files,
-                incoming.edges || []
-              )
+            const recomputed = recomputeSnapshot(
+              {
+                projectName: incoming.projectName || 'local-project',
+                rootPath: incoming.rootPath || trimmedUrl,
+                scannedAt: incoming.scannedAt || Date.now(),
+                source: 'agent',
+              },
+              incoming.files,
+              incoming.edges || []
             );
+            setSnapshot({
+              ...recomputed,
+              healthFindings: Array.isArray(incoming.healthFindings) ? incoming.healthFindings : undefined,
+              duplicateGroups: Array.isArray(incoming.duplicateGroups) ? incoming.duplicateGroups : undefined,
+              gitStats: incoming.gitStats,
+              codeScanAvailable: typeof incoming.codeScanAvailable === 'boolean'
+                ? incoming.codeScanAvailable
+                : Array.isArray(incoming.healthFindings),
+            });
           } else if (
             (data.type === 'file:added' ||
               data.type === 'file:changed' ||
@@ -224,7 +239,15 @@ export default function App() {
                 incomingSnap.files,
                 incomingSnap.edges || []
               );
-              setSnapshot(recomputed);
+              setSnapshot({
+                ...recomputed,
+                healthFindings: Array.isArray(incomingSnap.healthFindings) ? incomingSnap.healthFindings : undefined,
+                duplicateGroups: Array.isArray(incomingSnap.duplicateGroups) ? incomingSnap.duplicateGroups : undefined,
+                gitStats: incomingSnap.gitStats,
+                codeScanAvailable: typeof incomingSnap.codeScanAvailable === 'boolean'
+                  ? incomingSnap.codeScanAvailable
+                  : Array.isArray(incomingSnap.healthFindings),
+              });
 
               if (!seenEventIdsRef.current.has(rawEvent.id)) {
                 seenEventIdsRef.current.add(rawEvent.id);
@@ -302,8 +325,17 @@ export default function App() {
       parsed.files,
       Array.isArray(parsed.edges) ? parsed.edges : []
     );
-    setSnapshot(normalized);
+    setSnapshot({
+      ...normalized,
+      healthFindings: Array.isArray(parsed.healthFindings) ? parsed.healthFindings : undefined,
+      duplicateGroups: Array.isArray(parsed.duplicateGroups) ? parsed.duplicateGroups : undefined,
+      gitStats: parsed.gitStats,
+      codeScanAvailable: typeof parsed.codeScanAvailable === 'boolean'
+        ? parsed.codeScanAvailable
+        : Array.isArray(parsed.healthFindings),
+    });
     setSelectedFileId(null);
+    setGraphHighlightGroup(null);
     setActiveView('overview');
   };
 
@@ -524,14 +556,70 @@ export default function App() {
     );
   };
 
+  const handleExplainDuplicate = (group: DuplicateGroup) => {
+    runExplain(
+      {
+        mode: 'duplicate',
+        projectName: snapshot.projectName,
+        duplicate: {
+          similarity: group.similarity,
+          lineCount: group.lineCount,
+          occurrences: group.occurrences.map((o) => ({
+            fileId: o.fileId,
+            name: o.name,
+            startLine: o.startLine,
+            endLine: o.endLine,
+            preview: o.preview,
+          })),
+        },
+      },
+      '相似代码抽离建议',
+      `相似度 ${group.similarity}% · ${group.occurrences.length} 处重复片段`
+    );
+  };
+
+  const handleExplainHealth = (healthPayload: NonNullable<ExplainRequestPayload['health']>) => {
+    runExplain(
+      {
+        mode: 'health',
+        projectName: snapshot.projectName,
+        health: healthPayload,
+      },
+      '代码体检整改建议',
+      `综合健康评分 ${healthPayload.healthScore} / 100`
+    );
+  };
+
   const handleFocusInGraph = (fileId: string) => {
     setOnlyCircularGraph(false);
     setSelectedFileId(fileId);
     setActiveView('graph');
+    setGraphFocusRequest({ fileId, nonce: Date.now() });
+  };
+
+  const handleHighlightInGraph = (fileIds: string[], label: string) => {
+    if (fileIds.length === 0) return;
+    setOnlyCircularGraph(false);
+    setGraphHighlightGroup({ label, fileIds, nonce: Date.now() });
+    setActiveView('graph');
+  };
+
+  const handleHighlightImpact = (fileId: string, impactedIds: string[]) => {
+    const combined = Array.from(new Set([fileId, ...impactedIds]));
+    setOnlyCircularGraph(false);
+    setSelectedFileId(fileId);
+    setGraphHighlightGroup({
+      label: `影响面（波及 ${impactedIds.length} 个上游文件）`,
+      fileIds: combined,
+      nonce: Date.now(),
+    });
+    setActiveView('graph');
+    setGraphFocusRequest({ fileId, nonce: Date.now() });
   };
 
   const handleFocusCycle = (group: CircularGroup) => {
     setOnlyCircularGraph(true);
+    setGraphHighlightGroup(null);
     setSelectedFileId(group.cycle[0] || null);
     setActiveView('graph');
   };
@@ -779,6 +867,10 @@ export default function App() {
               selectedFileId={selectedFileId}
               recentChangedIds={recentChangedIds}
               onlyCircularDefault={onlyCircularGraph}
+              focusRequest={graphFocusRequest}
+              highlightGroup={graphHighlightGroup}
+              onClearHighlightGroup={() => setGraphHighlightGroup(null)}
+              rightInset={selectedFile ? inspectorWidth : 0}
               onSelectFile={(id) => setSelectedFileId(id)}
             />
           )}
@@ -788,6 +880,20 @@ export default function App() {
               snapshot={snapshot}
               selectedFileId={selectedFileId}
               onSelectFile={(id) => setSelectedFileId(id)}
+            />
+          )}
+
+          {activeView === 'health' && (
+            <CodeHealthView
+              snapshot={snapshot}
+              agentConnected={connectionState === 'connected'}
+              onSelectFile={(id) => setSelectedFileId(id)}
+              onFocusInGraph={handleFocusInGraph}
+              onHighlightInGraph={handleHighlightInGraph}
+              onExplainFile={handleExplainFile}
+              onExplainDuplicate={handleExplainDuplicate}
+              onExplainHealth={handleExplainHealth}
+              onRefreshSnapshot={handleRefreshSnapshot}
             />
           )}
 
@@ -841,12 +947,15 @@ export default function App() {
         file={selectedFile}
         snapshot={snapshot}
         agentConnected={connectionState === 'connected'}
+        healthFindings={snapshot.healthFindings}
         onClose={() => setSelectedFileId(null)}
         onSelectFile={(id) => setSelectedFileId(id)}
         onFocusInGraph={handleFocusInGraph}
+        onHighlightImpact={handleHighlightImpact}
         onExplainFile={handleExplainFile}
         onExplainFunction={handleExplainFunction}
         onRequestSnippet={handleRequestSnippet}
+        onWidthChange={setInspectorWidth}
       />
 
       {/* AI Explanation Drawer */}

@@ -1,4 +1,5 @@
 import type { DependencyEdge, FileNode, ProjectSnapshot } from '../types/analysis';
+import { detectDuplicatesFromFiles, scanSourceForFindings } from '../utils/healthAnalyzer';
 import { recomputeSnapshot } from '../utils/metrics';
 
 const NOW = Date.now();
@@ -175,7 +176,7 @@ const rawFiles: FileNode[] = [
       { id: 'src/services/orderService.ts::createOrder', name: 'createOrder', fileId: 'src/services/orderService.ts', kind: 'function', startLine: 122, endLine: 210, paramsCount: 2, complexity: 9, nestingDepth: 3, calls: ['chargePayment', 'reserveInventory', 'logEvent'], exported: true },
       { id: 'src/services/orderService.ts::reconcileOrderStatus', name: 'reconcileOrderStatus', fileId: 'src/services/orderService.ts', kind: 'function', startLine: 214, endLine: 304, paramsCount: 2, complexity: 7, nestingDepth: 3, calls: ['getPaymentStatus', 'logEvent'], exported: true },
     ],
-    snippet: `import { chargePayment, getPaymentStatus } from './paymentService';\nimport { reserveInventory } from './inventoryService';\nimport { logEvent } from '../utils/logger';\n\nexport function calculateOrderTotal(items: CartItem[], coupon?: Coupon, region?: string) {\n  let subtotal = 0;\n  for (const item of items) {\n    if (item.quantity <= 0) continue;\n    let unitPrice = item.price;\n    if (item.tier === 'bulk' && item.quantity >= 10) {\n      unitPrice = item.price * (item.discountRate ?? 0.88);\n    } else if (item.tier === 'member' && item.isEligible) {\n      unitPrice *= 0.92;\n    }\n    subtotal += unitPrice * item.quantity;\n  }\n  if (coupon && coupon.active) {\n    if (coupon.type === 'percent' && subtotal >= coupon.minSpend) {\n      subtotal -= Math.min(subtotal * coupon.value, coupon.maxDiscount ?? subtotal);\n    } else if (coupon.type === 'fixed') {\n      subtotal = Math.max(0, subtotal - coupon.value);\n    }\n  }\n  return region === 'EU' ? subtotal * 1.19 : subtotal * 1.08;\n}`,
+    snippet: `import { chargePayment, getPaymentStatus } from './paymentService';\nimport { reserveInventory } from './inventoryService';\nimport { logEvent } from '../utils/logger';\n\n// TODO: 拆分为独立的折扣与税率策略模块\nconst BILLING_GATEWAY = 'https://billing.internal.shopflow.dev/v2/quote';\n\nexport function calculateOrderTotal(items: CartItem[], coupon?: Coupon, region?: string) {\n  let subtotal = 0;\n  for (const item of items) {\n    if (item.quantity <= 0) continue;\n    let unitPrice = item.price;\n    if (item.tier === 'bulk' && item.quantity >= 10) {\n      unitPrice = item.price * (item.discountRate ?? 0.88);\n    } else if (item.tier === 'member' && item.isEligible) {\n      unitPrice *= 0.92;\n    }\n    subtotal += unitPrice * item.quantity;\n  }\n  if (coupon && coupon.active) {\n    if (coupon.type === 'percent' && subtotal >= coupon.minSpend) {\n      subtotal -= Math.min(subtotal * coupon.value, coupon.maxDiscount ?? subtotal);\n    } else if (coupon.type === 'fixed') {\n      subtotal = Math.max(0, subtotal - coupon.value);\n    }\n  }\n  console.log('quote subtotal', subtotal, BILLING_GATEWAY);\n  return region === 'EU' ? subtotal * 1.19 : subtotal * 1.08;\n}`,
   },
   {
     id: 'src/services/paymentService.ts',
@@ -201,7 +202,7 @@ const rawFiles: FileNode[] = [
       { id: 'src/services/paymentService.ts::refundPayment', name: 'refundPayment', fileId: 'src/services/paymentService.ts', kind: 'function', startLine: 142, endLine: 224, paramsCount: 2, complexity: 7, nestingDepth: 3, calls: ['reconcileOrderStatus', 'logEvent'], exported: true },
       { id: 'src/services/paymentService.ts::validateCard', name: 'validateCard', fileId: 'src/services/paymentService.ts', kind: 'function', startLine: 228, endLine: 298, paramsCount: 1, complexity: 5, nestingDepth: 2, calls: [], exported: true },
     ],
-    snippet: `import { reconcileOrderStatus } from './orderService';\nimport { apiRequest } from './apiClient';\nimport { logEvent } from '../utils/logger';\n\nexport async function chargePayment(orderId: string, amount: number, method: PaymentMethod) {\n  if (amount <= 0) throw new Error('Invalid payment amount');\n  const attempt = await apiRequest('/payments/charge', { orderId, amount, method });\n  if (attempt.status === 'succeeded') {\n    await reconcileOrderStatus(orderId, 'paid');\n  } else if (attempt.status === 'requires_action') {\n    logEvent('payment_3ds_required', { orderId });\n  }\n  return attempt;\n}`,
+    snippet: `import { reconcileOrderStatus } from './orderService';\nimport { apiRequest } from './apiClient';\nimport { logEvent } from '../utils/logger';\n\nexport async function chargePayment(orderId: string, amount: number, method: PaymentMethod) {\n  if (amount <= 0) throw new Error('Invalid payment amount');\n  try {\n    const attempt = await apiRequest('/payments/charge', { orderId, amount, method });\n    if (attempt.status === 'succeeded') {\n      await reconcileOrderStatus(orderId, 'paid');\n    } else if (attempt.status === 'requires_action') {\n      logEvent('payment_3ds_required', { orderId });\n    }\n    return attempt as any;\n  } catch (err) {}\n}`,
   },
   {
     id: 'src/services/inventoryService.ts',
@@ -324,7 +325,7 @@ const rawFiles: FileNode[] = [
       { id: 'analytics/pipeline.py::compute_cohort_metrics', name: 'compute_cohort_metrics', fileId: 'analytics/pipeline.py', kind: 'python_def', startLine: 132, endLine: 234, paramsCount: 2, complexity: 8, nestingDepth: 3, calls: ['calculate_retention'], exported: true },
       { id: 'analytics/pipeline.py::normalize_events', name: 'normalize_events', fileId: 'analytics/pipeline.py', kind: 'python_def', startLine: 238, endLine: 316, paramsCount: 1, complexity: 4, nestingDepth: 2, calls: [], exported: true },
     ],
-    snippet: `from analytics.metrics import calculate_retention\nfrom analytics.report_builder import build_daily_report\nfrom analytics.config import load_pipeline_config\n\nasync def run_etl_pipeline(source_path: str, window_days: int = 30, dry_run: bool = False):\n    cfg = load_pipeline_config()\n    raw_events = normalize_events(source_path)\n    cohorts = compute_cohort_metrics(raw_events, window_days)\n    if not dry_run and len(cohorts) > 0:\n        return build_daily_report(cohorts, cfg["output_dir"])\n    return {"status": "skipped", "records": len(raw_events)}`,
+    snippet: `from analytics.metrics import calculate_retention\nfrom analytics.report_builder import build_daily_report\nfrom analytics.config import load_pipeline_config\n\n# FIXME: 硬编码报表仓库地址待迁入环境变量\nWAREHOUSE_HOST = "10.24.18.92:5432"\n\nasync def run_etl_pipeline(source_path: str, window_days: int = 30, dry_run: bool = False):\n    cfg = load_pipeline_config()\n    raw_events = normalize_events(source_path)\n    cohorts = compute_cohort_metrics(raw_events, window_days)\n    try:\n        if not dry_run and len(cohorts) > 0:\n            print("building report", WAREHOUSE_HOST)\n            return build_daily_report(cohorts, cfg["output_dir"])\n    except Exception:\n        pass\n    return {"status": "skipped", "records": len(raw_events)}`,
   },
   {
     id: 'analytics/report_builder.py',
@@ -421,6 +422,30 @@ const rawFiles: FileNode[] = [
       { id: 'src/components/RevenueChart.jsx::normalizeSeries', name: 'normalizeSeries', fileId: 'src/components/RevenueChart.jsx', kind: 'arrow', startLine: 116, endLine: 154, paramsCount: 1, complexity: 4, nestingDepth: 2, calls: [], exported: false },
     ],
   },
+  {
+    id: 'src/utils/legacyPricing.ts',
+    name: 'legacyPricing.ts',
+    dir: 'src/utils',
+    language: 'ts',
+    sizeBytes: 2140,
+    totalLines: 78,
+    codeLines: 62,
+    commentLines: 6,
+    complexity: 9,
+    maxFunctionComplexity: 9,
+    nestingDepth: 3,
+    maintainability: 79,
+    fanIn: 0,
+    fanOut: 0,
+    churnCount: 0,
+    exports: ['legacyCalculateTotal', 'deprecatedTaxHelper'],
+    externalImports: [],
+    lastModified: NOW - 240 * HOUR,
+    functions: [
+      { id: 'src/utils/legacyPricing.ts::legacyCalculateTotal', name: 'legacyCalculateTotal', fileId: 'src/utils/legacyPricing.ts', kind: 'function', startLine: 4, endLine: 46, paramsCount: 3, complexity: 9, nestingDepth: 3, calls: [], exported: true },
+    ],
+    snippet: `// HACK: 旧版定价逻辑，待确认无外部脚本引用后移除\nexport function legacyCalculateTotal(items: any[], coupon?: any, region?: string) {\n  let subtotal = 0;\n  for (const item of items) {\n    if (item.quantity <= 0) continue;\n    let unitPrice = item.price;\n    if (item.tier === 'bulk' && item.quantity >= 10) {\n      unitPrice = item.price * (item.discountRate ?? 0.88);\n    } else if (item.tier === 'member' && item.isEligible) {\n      unitPrice *= 0.92;\n    }\n    subtotal += unitPrice * item.quantity;\n  }\n  return region === 'EU' ? subtotal * 1.19 : subtotal * 1.08;\n}`,
+  },
 ];
 
 const rawEdges: DependencyEdge[] = [
@@ -459,7 +484,7 @@ const rawEdges: DependencyEdge[] = [
   { id: 'e33', source: 'analytics/report_builder.py', target: 'analytics/config.py', kind: 'python', symbols: ['load_pipeline_config'] },
 ];
 
-export const DEMO_SNAPSHOT: ProjectSnapshot = recomputeSnapshot(
+const baseDemo = recomputeSnapshot(
   {
     projectName: 'shopflow-platform',
     rootPath: '~/workspace/shopflow-platform (演示快照)',
@@ -469,3 +494,34 @@ export const DEMO_SNAPSHOT: ProjectSnapshot = recomputeSnapshot(
   rawFiles,
   rawEdges
 );
+
+const demoFindings = baseDemo.files.flatMap((f) =>
+  f.snippet ? scanSourceForFindings(f.id, f.snippet, f.language) : []
+);
+const demoDuplicates = detectDuplicatesFromFiles(baseDemo.files);
+
+export const DEMO_SNAPSHOT: ProjectSnapshot = {
+  ...baseDemo,
+  codeScanAvailable: true,
+  healthFindings: demoFindings,
+  duplicateGroups: demoDuplicates,
+  gitStats: {
+    available: true,
+    branch: 'main',
+    rangeLabel: '近 90 天（演示 Git 提交统计）',
+    hotspots: [
+      { fileId: 'src/services/orderService.ts', commits: 28, authors: ['lin.z', 'chen.w'], lastCommitAt: NOW - 1 * HOUR },
+      { fileId: 'src/services/paymentService.ts', commits: 21, authors: ['chen.w', 'zhou.y'], lastCommitAt: NOW - 2 * HOUR },
+      { fileId: 'src/components/OrderDashboard.tsx', commits: 17, authors: ['lin.z', 'xu.m'], lastCommitAt: NOW - 2 * HOUR },
+      { fileId: 'analytics/pipeline.py', commits: 14, authors: ['wang.q'], lastCommitAt: NOW - 5 * HOUR },
+      { fileId: 'src/components/CheckoutDrawer.tsx', commits: 12, authors: ['chen.w', 'xu.m'], lastCommitAt: NOW - 4 * HOUR },
+      { fileId: 'src/App.tsx', commits: 10, authors: ['lin.z', 'xu.m'], lastCommitAt: NOW - 3 * HOUR },
+    ],
+    coChanges: [
+      { fileA: 'src/services/orderService.ts', fileB: 'src/services/paymentService.ts', count: 14 },
+      { fileA: 'src/components/CheckoutDrawer.tsx', fileB: 'src/services/paymentService.ts', count: 8 },
+      { fileA: 'analytics/pipeline.py', fileB: 'analytics/report_builder.py', count: 7 },
+      { fileA: 'src/components/OrderDashboard.tsx', fileB: 'src/services/orderService.ts', count: 5 },
+    ],
+  },
+};
