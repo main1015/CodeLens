@@ -103,7 +103,9 @@ export function AiExplainDrawer({
           </div>
         ) : (
           <>
-            {content ? <SafeMarkdown text={content} /> : loading && (
+            {content ? (
+              <SafeMarkdown text={content} />
+            ) : loading ? (
               <div className="space-y-3 py-4">
                 <div className="h-3.5 w-1/3 animate-pulse rounded bg-slate-200" />
                 <div className="h-3 w-full animate-pulse rounded bg-slate-100" />
@@ -111,6 +113,29 @@ export function AiExplainDrawer({
                 <div className="h-3.5 w-2/5 animate-pulse rounded bg-slate-200 pt-2" />
                 <div className="h-3 w-full animate-pulse rounded bg-slate-100" />
                 <div className="h-3 w-4/6 animate-pulse rounded bg-slate-100" />
+              </div>
+            ) : (
+              <div className="rounded-md border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
+                <p className="font-medium text-slate-800">未收到模型输出内容</p>
+                <p className="mt-1.5 leading-relaxed text-slate-500">
+                  本次请求已结束，但没有返回正文。请查看终端中的 <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px]">[AI]</code> 日志，或检查当前模型配置。
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={onRetry}
+                    className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    <RefreshCw className="h-3 w-3" />重试
+                  </button>
+                  {onOpenSettings && (
+                    <button
+                      onClick={onOpenSettings}
+                      className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Settings2 className="h-3 w-3" />检查模型配置
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             {loading && content && <p className="mt-3 text-[11px] text-slate-400">正在生成分析内容...</p>}

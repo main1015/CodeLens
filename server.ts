@@ -289,6 +289,12 @@ async function fetchLocalModels(provider: AiProviderType, rawBaseUrl: string): P
   return { models: Array.from(new Set(models)), latencyMs, endpoint };
 }
 
+function formatLogTime(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 app.post('/api/ai/models', async (req, res) => {
   const provider: AiProviderType =
     req.body?.provider === 'ollama' || req.body?.provider === 'openai_compatible' || req.body?.provider === 'gemini'
@@ -297,6 +303,7 @@ app.post('/api/ai/models', async (req, res) => {
 
   try {
     const result = await fetchLocalModels(provider, req.body?.baseUrl || '');
+    console.log(`[${formatLogTime()}] [AI] models provider=${provider} endpoint=${result.endpoint} count=${result.models.length} latency=${result.latencyMs}ms`);
     res.json({
       ok: true,
       provider,
@@ -306,9 +313,11 @@ app.post('/api/ai/models', async (req, res) => {
     });
   } catch (err) {
     const endpoint = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : '';
+    const message = explainLocalFetchError(err, endpoint);
+    console.warn(`[${formatLogTime()}] [AI] models failed provider=${provider} endpoint=${endpoint}: ${message}`);
     res.status(400).json({
       ok: false,
-      message: explainLocalFetchError(err, endpoint),
+      message,
       models: [],
     });
   }
@@ -337,6 +346,7 @@ app.post('/api/ai/test', async (req, res) => {
 
     const result = await fetchLocalModels(config.provider, config.baseUrl);
     const hasConfigured = result.models.includes(config.model);
+    console.log(`[${formatLogTime()}] [AI] test ok provider=${config.provider} endpoint=${result.endpoint} model=${config.model} found=${hasConfigured} latency=${result.latencyMs}ms`);
     res.json({
       ok: true,
       latencyMs: result.latencyMs,
@@ -351,37 +361,137 @@ app.post('/api/ai/test', async (req, res) => {
           : `连接成功（${result.latencyMs}ms），找到 ${result.models.length} 个模型，但未匹配到「${config.model}」，可点击上方列表切换。`,
     });
   } catch (err) {
+    const message = explainLocalFetchError(err, config.baseUrl);
+    console.warn(`[${formatLogTime()}] [AI] test failed provider=${config.provider} baseUrl=${config.baseUrl}: ${message}`);
     res.status(400).json({
       ok: false,
-      message: explainLocalFetchError(err, config.baseUrl),
+      message,
     });
   }
 });
 
 app.post('/api/explain', async (req, res) => {
   const config = sanitizeAiConfig(req.body?.aiConfig);
+  const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'default';
   const { system, prompt } = buildExplainPrompt(req.body || {});
+  const startedAt = Date.now();
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  // NOTE: Listen on `res.on('close')`, NOT `req.on('close')`.
+  // In Node 18+/Express, `req.on('close')` fires as soon as express.json() consumes the POST body.
   const upstreamAbort = new AbortController();
-  req.on('close', () => {
-    if (!res.writableEnded) upstreamAbort.abort();
+  let clientClosed = false;
+  let timedOut = false;
+
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      upstreamAbort.abort();
+    }
   });
 
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    upstreamAbort.abort();
+  }, 120000);
+
   const sendEvent = (data: Record<string, unknown>) => {
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !res.destroyed) {
       res.write(`data: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  let targetEndpoint = 'server:gemini';
+  let outputChars = 0;
+  let thinkingChars = 0;
+
+  const emitDelta = (text: string) => {
+    if (text) {
+      outputChars += text.length;
+      sendEvent({ type: 'delta', text });
     }
   };
 
   sendEvent({ type: 'meta', provider: config.provider, model: config.model });
 
+  const finalizeStream = () => {
+    if (clientClosed) {
+      console.log(`[${formatLogTime()}] [AI] aborted by client provider=${config.provider} model=${config.model} chars=${outputChars} elapsed=${Date.now() - startedAt}ms`);
+      return;
+    }
+    if (timedOut) {
+      const msg = explainLocalFetchError(new Error('timeout'), targetEndpoint);
+      console.warn(`[${formatLogTime()}] [AI] timeout provider=${config.provider} model=${config.model} endpoint=${targetEndpoint} elapsed=${Date.now() - startedAt}ms`);
+      sendEvent({ type: 'error', message: msg });
+      return;
+    }
+    if (outputChars === 0) {
+      const msg =
+        thinkingChars > 0
+          ? '模型仅输出了思考过程（thinking），未生成最终正文。请调大「最大输出 Token」或切换为非思考/代码模型（如 qwen2.5-coder）。'
+          : `模型（${config.model}）已完成响应但未返回任何正文内容，请检查模型名称、本地服务日志或最大 Token 设置。`;
+      console.warn(`[${formatLogTime()}] [AI] empty output provider=${config.provider} model=${config.model} endpoint=${targetEndpoint} thinkingChars=${thinkingChars} elapsed=${Date.now() - startedAt}ms`);
+      sendEvent({ type: 'error', message: msg });
+      return;
+    }
+    console.log(`[${formatLogTime()}] [AI] done provider=${config.provider} model=${config.model} chars=${outputChars} elapsed=${Date.now() - startedAt}ms`);
+    sendEvent({ type: 'done' });
+  };
+
+  const handleOllamaLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (parsed?.error) {
+      throw new Error(`Ollama 返回错误：${String(parsed.error)}`);
+    }
+    const text = parsed?.message?.content;
+    if (typeof text === 'string' && text) {
+      emitDelta(text);
+    }
+    const thinking = parsed?.message?.thinking;
+    if (typeof thinking === 'string' && thinking) {
+      thinkingChars += thinking.length;
+    }
+  };
+
+  const handleOpenAiLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (parsed?.error) {
+      const errMsg = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message || JSON.stringify(parsed.error);
+      throw new Error(`模型服务返回错误：${errMsg}`);
+    }
+    const delta = parsed?.choices?.[0]?.delta?.content;
+    if (typeof delta === 'string' && delta) {
+      emitDelta(delta);
+    }
+    const reasoning = parsed?.choices?.[0]?.delta?.reasoning_content;
+    if (typeof reasoning === 'string' && reasoning) {
+      thinkingChars += reasoning.length;
+    }
+  };
+
   try {
     if (config.provider === 'gemini') {
+      console.log(`[${formatLogTime()}] [AI] explain start provider=gemini model=${config.model} mode=${mode} stream=true`);
       const ai = getGeminiClient();
       const stream = await ai.interactions.create({
         model: config.model || 'gemini-helium',
@@ -395,17 +505,22 @@ app.post('/api/explain', async (req, res) => {
       for await (const event of stream) {
         if (upstreamAbort.signal.aborted) break;
         if (event.event_type === 'step.delta' && event.delta?.type === 'text' && event.delta.text) {
-          sendEvent({ type: 'delta', text: event.delta.text });
+          emitDelta(event.delta.text);
         }
       }
-      sendEvent({ type: 'done' });
+      finalizeStream();
       return;
     }
 
     if (config.provider === 'ollama') {
-      const baseUrl = sanitizeBaseUrl(config.baseUrl).replace(/\/api\/chat$/, '').replace(/\/v1$/, '');
-      const endpoint = `${baseUrl}/api/chat`;
-      const response = await fetch(endpoint, {
+      const baseUrl = sanitizeBaseUrl(config.baseUrl)
+        .replace(/\/api\/chat$/, '')
+        .replace(/\/api$/, '')
+        .replace(/\/v1$/, '');
+      targetEndpoint = `${baseUrl}/api/chat`;
+      console.log(`[${formatLogTime()}] [AI] explain start provider=ollama model=${config.model} endpoint=${targetEndpoint} mode=${mode} stream=${config.stream}`);
+
+      const response = await fetch(targetEndpoint, {
         method: 'POST',
         headers: getLocalAuthHeaders(),
         body: JSON.stringify({
@@ -420,7 +535,7 @@ app.post('/api/explain', async (req, res) => {
             num_predict: config.maxTokens,
           },
         }),
-        signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(120000)]),
+        signal: upstreamAbort.signal,
       });
 
       if (!response.ok || !response.body) {
@@ -430,9 +545,14 @@ app.post('/api/explain', async (req, res) => {
 
       if (!config.stream) {
         const json = (await response.json()) as any;
-        const text = json?.message?.content || '';
-        if (text) sendEvent({ type: 'delta', text });
-        sendEvent({ type: 'done' });
+        if (json?.error) {
+          throw new Error(`Ollama 返回错误：${String(json.error)}`);
+        }
+        const text = typeof json?.message?.content === 'string' ? json.message.content : '';
+        const thinking = typeof json?.message?.thinking === 'string' ? json.message.thinking : '';
+        if (thinking) thinkingChars += thinking.length;
+        if (text) emitDelta(text);
+        finalizeStream();
         return;
       }
 
@@ -446,27 +566,23 @@ app.post('/api/explain', async (req, res) => {
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          try {
-            const parsed = JSON.parse(line);
-            const text = parsed?.message?.content;
-            if (typeof text === 'string' && text) {
-              sendEvent({ type: 'delta', text });
-            }
-          } catch {
-            // skip malformed chunk
-          }
+          handleOllamaLine(rawLine);
         }
       }
-      sendEvent({ type: 'done' });
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        handleOllamaLine(buffer);
+      }
+      finalizeStream();
       return;
     }
 
     // OpenAI-compatible local / self-hosted endpoint
     const baseUrl = sanitizeBaseUrl(config.baseUrl);
-    const endpoint = buildOpenAiEndpoint(baseUrl, '/chat/completions');
-    const response = await fetch(endpoint, {
+    targetEndpoint = buildOpenAiEndpoint(baseUrl, '/chat/completions');
+    console.log(`[${formatLogTime()}] [AI] explain start provider=openai_compatible model=${config.model} endpoint=${targetEndpoint} mode=${mode} stream=${config.stream}`);
+
+    const response = await fetch(targetEndpoint, {
       method: 'POST',
       headers: getLocalAuthHeaders(),
       body: JSON.stringify({
@@ -479,7 +595,7 @@ app.post('/api/explain', async (req, res) => {
           { role: 'user', content: prompt },
         ],
       }),
-      signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(120000)]),
+      signal: upstreamAbort.signal,
     });
 
     if (!response.ok || !response.body) {
@@ -489,9 +605,15 @@ app.post('/api/explain', async (req, res) => {
 
     if (!config.stream) {
       const json = (await response.json()) as any;
-      const text = json?.choices?.[0]?.message?.content || '';
-      if (text) sendEvent({ type: 'delta', text });
-      sendEvent({ type: 'done' });
+      if (json?.error) {
+        const errMsg = typeof json.error === 'string' ? json.error : json.error?.message || JSON.stringify(json.error);
+        throw new Error(`模型服务返回错误：${errMsg}`);
+      }
+      const text = typeof json?.choices?.[0]?.message?.content === 'string' ? json.choices[0].message.content : '';
+      const reasoning = typeof json?.choices?.[0]?.message?.reasoning_content === 'string' ? json.choices[0].message.reasoning_content : '';
+      if (reasoning) thinkingChars += reasoning.length;
+      if (text) emitDelta(text);
+      finalizeStream();
       return;
     }
 
@@ -505,34 +627,34 @@ app.post('/api/explain', async (req, res) => {
       const parts = buffer.split('\n');
       buffer = parts.pop() || '';
       for (const rawLine of parts) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(payload);
-          const delta = parsed?.choices?.[0]?.delta?.content;
-          if (typeof delta === 'string' && delta) {
-            sendEvent({ type: 'delta', text: delta });
-          }
-        } catch {
-          // skip malformed SSE line
-        }
+        handleOpenAiLine(rawLine);
       }
     }
-    sendEvent({ type: 'done' });
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      handleOpenAiLine(buffer);
+    }
+    finalizeStream();
   } catch (err: unknown) {
-    if (upstreamAbort.signal.aborted) return;
-    const message = err instanceof Error ? err.message : '调用 AI 分析服务失败，请稍后重试。';
-    const friendly =
-      config.provider === 'gemini' && message.includes('GEMINI_API_KEY')
-        ? '服务端尚未配置 GEMINI_API_KEY。可在 .env 中配置后重启服务，或前往「AI 模型配置」切换为本地 Ollama / OpenAI 兼容模型。'
-        : config.provider !== 'gemini'
-        ? explainLocalFetchError(err, config.baseUrl)
-        : message;
+    if (clientClosed) {
+      console.log(`[${formatLogTime()}] [AI] request cancelled by client provider=${config.provider} model=${config.model} elapsed=${Date.now() - startedAt}ms`);
+      return;
+    }
+    const rawMsg = err instanceof Error ? err.message : '调用 AI 分析服务失败，请稍后重试。';
+    const friendly = timedOut
+      ? explainLocalFetchError(new Error('timeout'), targetEndpoint)
+      : config.provider === 'gemini' && rawMsg.includes('GEMINI_API_KEY')
+      ? '服务端尚未配置 GEMINI_API_KEY。可在 .env 中配置后重启服务，或前往「AI 模型配置」切换为本地 Ollama / OpenAI 兼容模型。'
+      : config.provider !== 'gemini'
+      ? explainLocalFetchError(err, targetEndpoint)
+      : rawMsg;
+    console.warn(`[${formatLogTime()}] [AI] explain error provider=${config.provider} model=${config.model} endpoint=${targetEndpoint} elapsed=${Date.now() - startedAt}ms: ${friendly}`);
     sendEvent({ type: 'error', message: friendly });
   } finally {
-    res.end();
+    clearTimeout(timeoutTimer);
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 

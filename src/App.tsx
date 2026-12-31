@@ -346,39 +346,52 @@ export default function App() {
         const decoder = new TextDecoder();
         let buffer = '';
 
+        const processChunk = (chunk: string) => {
+          const line = chunk.trim();
+          if (!line.startsWith('data:')) return;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) return;
+          try {
+            const evt = JSON.parse(jsonStr);
+            if (evt.type === 'meta' && evt.provider && evt.model) {
+              const p = evt.provider as keyof typeof PROVIDER_META;
+              const pLabel = PROVIDER_META[p]?.shortLabel || String(evt.provider);
+              setAiModelLabel(`${pLabel} · ${evt.model}`);
+            } else if (evt.type === 'delta' && evt.text) {
+              setAiContent((prev) => prev + evt.text);
+            } else if (evt.type === 'error') {
+              setAiError(evt.message || 'AI 解读请求失败。');
+            }
+          } catch {
+            // skip invalid SSE line
+          }
+        };
+
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const parts = buffer.split('\n\n');
           buffer = parts.pop() || '';
-
           for (const chunk of parts) {
-            const line = chunk.trim();
-            if (!line.startsWith('data:')) continue;
-            const jsonStr = line.slice(5).trim();
-            if (!jsonStr) continue;
-            try {
-              const evt = JSON.parse(jsonStr);
-              if (evt.type === 'meta' && evt.provider && evt.model) {
-                const p = evt.provider as keyof typeof PROVIDER_META;
-                const pLabel = PROVIDER_META[p]?.shortLabel || String(evt.provider);
-                setAiModelLabel(`${pLabel} · ${evt.model}`);
-              } else if (evt.type === 'delta' && evt.text) {
-                setAiContent((prev) => prev + evt.text);
-              } else if (evt.type === 'error') {
-                setAiError(evt.message || 'AI 解读请求失败。');
-              }
-            } catch {
-              // skip invalid SSE line
-            }
+            processChunk(chunk);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const chunk of buffer.split('\n\n')) {
+            processChunk(chunk);
           }
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setAiError(err instanceof Error ? err.message : '网络请求失败，请检查服务端连接。');
+        if (aiAbortRef.current === controller) {
+          setAiError(err instanceof Error ? err.message : '网络请求失败，请检查服务端连接。');
+        }
       } finally {
-        setAiLoading(false);
+        if (aiAbortRef.current === controller) {
+          setAiLoading(false);
+        }
       }
     },
     [aiConfig]
