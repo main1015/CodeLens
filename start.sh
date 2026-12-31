@@ -168,12 +168,22 @@ extract_agent_script() {
 }
 
 run_agent() {
-  check_node
-  ensure_deps
+  if ! command -v node >/dev/null 2>&1; then
+    error "未检测到 Node.js，请先安装 Node.js 18 或更高版本。"
+    exit 1
+  fi
+  local major
+  major="$(node -p "process.versions.node.split('.')[0]")"
+  if (( major < 18 )); then
+    error "当前 Node.js 版本为 $(node -v)，CodeLens Agent 需要 Node.js >= 18。"
+    exit 1
+  fi
   if [[ ! -f "$SCRIPT_DIR/codelens-agent.mjs" ]]; then
+    check_node
+    ensure_deps
     extract_agent_script
   fi
-  info "正在启动本地分析 Agent..."
+  info "正在启动本地分析 Agent（零依赖模式）..."
   exec node "$SCRIPT_DIR/codelens-agent.mjs" "$@"
 }
 
