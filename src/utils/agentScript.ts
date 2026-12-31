@@ -53,6 +53,36 @@ function parseArgs(argv) {
 
 function toPosix(p) { return p.split(path.sep).join('/'); }
 
+function nowTime() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return \`\${pad(d.getHours())}:\${pad(d.getMinutes())}:\${pad(d.getSeconds())}\`;
+}
+
+function log(level, message) {
+  console.log(\`[\${nowTime()}] [\${level}] \${message}\`);
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return \`\${bytes} B\`;
+  if (bytes < 1024 * 1024) return \`\${(bytes / 1024).toFixed(1)} KB\`;
+  return \`\${(bytes / (1024 * 1024)).toFixed(2)} MB\`;
+}
+
+function formatDelta(n, unit = '') {
+  if (!n) return \`0\${unit}\`;
+  return \`\${n > 0 ? '+' : ''}\${n}\${unit}\`;
+}
+
+function formatLangBreakdown(counts) {
+  return Object.entries(counts)
+    .filter(([, count]) => count > 0)
+    .map(([lang, count]) => \`\${lang}: \${count}\`)
+    .join(', ') || '无匹配文件';
+}
+
+let lastScanMs = 0;
+
 function walkFiles(dir, list = []) {
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return list; }
@@ -271,6 +301,7 @@ function detectCircular(files, edges) {
 }
 
 function buildSnapshot(churnMap) {
+  const scanStartedAt = Date.now();
   const analyzed = walkFiles(TARGET_DIR).map((fp) => {
     const rel = toPosix(path.relative(TARGET_DIR, fp));
     const lang = EXT_LANG[path.extname(fp).toLowerCase()];
@@ -318,6 +349,7 @@ function buildSnapshot(churnMap) {
     complexitySum += f.complexity; if (f.complexity > maxComplexity) maxComplexity = f.complexity;
     if (f.complexity >= 20) high++; else if (f.complexity >= 10) med++; else low++;
   }
+  lastScanMs = Date.now() - scanStartedAt;
   return {
     projectName: path.basename(TARGET_DIR), rootPath: TARGET_DIR, scannedAt: Date.now(), source: 'agent', files, edges, circularGroups: groups,
     summary: { fileCount: files.length, totalBytes, totalLines, totalCodeLines, totalFunctions, avgComplexity: files.length ? Number((complexitySum / files.length).toFixed(1)) : 0, maxComplexity, circularCount: groups.length, languageCounts, languageBytes, highRiskCount: high, mediumRiskCount: med, lowRiskCount: low },
@@ -358,12 +390,15 @@ function decodeWsFrames(buffer) {
 }
 
 const churnMap = new Map();
+log('INFO', \`正在扫描目录: \${TARGET_DIR} ...\`);
 let currentSnapshot = buildSnapshot(churnMap);
 
 if (EXPORT_PATH) {
   const outPath = path.resolve(EXPORT_PATH);
   fs.writeFileSync(outPath, JSON.stringify(currentSnapshot, null, 2), 'utf8');
-  console.log(\`[CodeLens Agent] Exported to \${outPath} (\${currentSnapshot.summary.fileCount} files)\`);
+  const s = currentSnapshot.summary;
+  log('EXPORT', \`已导出分析快照: \${outPath}\`);
+  log('SCAN', \`统计: \${s.fileCount} 文件 (\${formatLangBreakdown(s.languageCounts)}) | \${s.totalCodeLines} 代码行 | \${s.totalFunctions} 个函数 | \${currentSnapshot.edges.length} 条依赖边 | \${s.circularCount} 组循环依赖 | 耗时 \${lastScanMs}ms\`);
   if (!args.serve) process.exit(0);
 }
 
@@ -371,22 +406,56 @@ const clients = new Set();
 const broadcast = (payload) => { const f = encodeWsFrame(payload); for (const s of clients) if (!s.destroyed) s.write(f); };
 
 const server = http.createServer((req, res) => {
+  const reqUrl = req.url || '/';
+  const remoteAddr = req.socket.remoteAddress || 'unknown';
+  if (reqUrl !== '/favicon.ico') {
+    log('HTTP', \`\${req.method} \${reqUrl} <- \${remoteAddr} (状态检查)\`);
+  }
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.end(JSON.stringify({ status: 'ok', project: currentSnapshot.projectName, files: currentSnapshot.summary.fileCount }));
+  res.end(JSON.stringify({
+    status: 'ok',
+    service: 'codelens-agent',
+    project: currentSnapshot.projectName,
+    files: currentSnapshot.summary.fileCount,
+    functions: currentSnapshot.summary.totalFunctions,
+    edges: currentSnapshot.edges.length,
+    circularGroups: currentSnapshot.summary.circularCount,
+    websocket: \`ws://\${HOST}:\${PORT}\`,
+    hint: '这是本地分析 Agent 的 WebSocket/健康检查端口，不是 Web 界面。请在另一个终端运行 bash start.sh，然后打开 http://localhost:3000 连接此地址。',
+  }));
 });
 
 server.on('upgrade', (req, socket) => {
+  const remoteAddr = req.socket.remoteAddress || 'unknown';
   const u = new URL(req.url || '/', \`http://\${HOST}:\${PORT}\`);
-  if (TOKEN && u.searchParams.get('token') !== TOKEN) { socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n'); socket.destroy(); return; }
+  if (TOKEN && u.searchParams.get('token') !== TOKEN) {
+    log('AUTH', \`拒绝连接 (401 Token 不匹配) <- \${remoteAddr}\`);
+    socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n');
+    socket.destroy();
+    return;
+  }
   const key = req.headers['sec-websocket-key'];
-  if (!key) { socket.destroy(); return; }
+  if (!key) {
+    log('WS', \`忽略非法升级请求 <- \${remoteAddr}\`);
+    socket.destroy();
+    return;
+  }
   const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write(\`HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: \${accept}\\r\\n\\r\\n\`);
   clients.add(socket);
+  log('WS', \`客户端已连接 <- \${remoteAddr} (当前在线: \${clients.size}) | 已推送初始快照 (\${currentSnapshot.summary.fileCount} 文件, \${currentSnapshot.edges.length} 边)\`);
   socket.write(encodeWsFrame({ type: 'snapshot:init', payload: currentSnapshot }));
 
   let buf = Buffer.alloc(0);
+  let closed = false;
+  const markClosed = () => {
+    if (closed) return;
+    closed = true;
+    clients.delete(socket);
+    log('WS', \`客户端已断开 <- \${remoteAddr} (当前在线: \${clients.size})\`);
+  };
+
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     const { messages, remaining } = decodeWsFrames(buf); buf = remaining;
@@ -396,20 +465,37 @@ server.on('upgrade', (req, socket) => {
         const cmd = JSON.parse(msg.text || '{}');
         if (cmd.type === 'snapshot:refresh') {
           currentSnapshot = buildSnapshot(churnMap);
+          const s = currentSnapshot.summary;
+          log('REFRESH', \`手动刷新完成 <- \${remoteAddr} | \${s.fileCount} 文件, \${s.totalFunctions} 函数, \${currentSnapshot.edges.length} 边, \${s.circularCount} 组循环依赖 | 耗时 \${lastScanMs}ms\`);
           socket.write(encodeWsFrame({ type: 'snapshot:init', payload: currentSnapshot }));
-        } else if (cmd.type === 'file:read' && ALLOW_READ && cmd.fileId) {
+        } else if (cmd.type === 'file:read' && cmd.fileId) {
+          if (!ALLOW_READ) {
+            log('READ', \`已拒绝代码读取 (--no-read): \${cmd.fileId} <- \${remoteAddr}\`);
+            continue;
+          }
           const safe = path.resolve(TARGET_DIR, cmd.fileId);
-          if (safe.startsWith(TARGET_DIR) && fs.existsSync(safe)) {
-            socket.write(encodeWsFrame({ type: 'file:content', fileId: cmd.fileId, snippet: fs.readFileSync(safe, 'utf8').slice(0, 16000) }));
+          const insideRoot = safe === TARGET_DIR || safe.startsWith(TARGET_DIR + path.sep);
+          if (insideRoot && fs.existsSync(safe)) {
+            const snippet = fs.readFileSync(safe, 'utf8').slice(0, 16000);
+            socket.write(encodeWsFrame({ type: 'file:content', fileId: cmd.fileId, snippet }));
+            log('READ', \`已发送代码片段: \${cmd.fileId} (\${snippet.length} 字符) -> \${remoteAddr}\`);
+          } else {
+            log('READ', \`读取失败 (路径无效或不存在): \${cmd.fileId} <- \${remoteAddr}\`);
           }
         }
-      } catch {}
+      } catch {
+        log('WARN', \`收到无法解析的客户端消息 <- \${remoteAddr}\`);
+      }
     }
   });
-  socket.on('close', () => clients.delete(socket));
-  socket.on('error', () => clients.delete(socket));
+  socket.on('close', markClosed);
+  socket.on('error', (err) => {
+    log('WARN', \`客户端连接异常 <- \${remoteAddr}: \${err.message}\`);
+    markClosed();
+  });
 });
 
+let watchStatus = '未启用';
 const timers = new Map();
 try {
   fs.watch(TARGET_DIR, { recursive: true }, (_ev, filename) => {
@@ -423,24 +509,65 @@ try {
       const full = path.join(TARGET_DIR, filename);
       const prev = currentSnapshot.files.find((f) => f.id === rel);
       if (!fs.existsSync(full) && prev) {
+        const bytesDelta = -prev.sizeBytes;
+        const linesDelta = -prev.totalLines;
+        const complexityDelta = -prev.complexity;
+        const functionsDelta = -prev.functions.length;
         currentSnapshot = buildSnapshot(churnMap);
-        broadcast({ type: 'file:removed', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: 'removed', fileId: rel, timestamp: Date.now(), bytesDelta: -prev.sizeBytes, linesDelta: -prev.totalLines, complexityDelta: -prev.complexity, functionsDelta: -prev.functions.length, impactedFiles: [] }, snapshot: currentSnapshot });
+        broadcast({ type: 'file:removed', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: 'removed', fileId: rel, timestamp: Date.now(), bytesDelta, linesDelta, complexityDelta, functionsDelta, impactedFiles: [] }, snapshot: currentSnapshot });
+        log('WATCH', \`REMOVED  \${rel} | 体积 \${formatDelta(bytesDelta, ' B')}, 行数 \${formatDelta(linesDelta)}, 函数 \${formatDelta(functionsDelta)}, 复杂度 \${formatDelta(complexityDelta)} | 重扫 \${lastScanMs}ms | 已通知 \${clients.size} 个客户端\`);
       } else if (fs.existsSync(full)) {
         churnMap.set(rel, (churnMap.get(rel) || 0) + 1);
         const nextSnap = buildSnapshot(churnMap);
         const next = nextSnap.files.find((f) => f.id === rel);
         currentSnapshot = nextSnap;
-        if (next) broadcast({ type: prev ? 'file:changed' : 'file:added', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: prev ? 'modified' : 'added', fileId: rel, timestamp: Date.now(), bytesDelta: next.sizeBytes - (prev?.sizeBytes || 0), linesDelta: next.totalLines - (prev?.totalLines || 0), complexityDelta: next.complexity - (prev?.complexity || 0), functionsDelta: next.functions.length - (prev?.functions.length || 0), impactedFiles: [] }, snapshot: currentSnapshot });
+        if (next) {
+          const bytesDelta = next.sizeBytes - (prev?.sizeBytes || 0);
+          const linesDelta = next.totalLines - (prev?.totalLines || 0);
+          const complexityDelta = next.complexity - (prev?.complexity || 0);
+          const functionsDelta = next.functions.length - (prev?.functions.length || 0);
+          const label = prev ? 'MODIFIED' : 'ADDED   ';
+          broadcast({ type: prev ? 'file:changed' : 'file:added', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: prev ? 'modified' : 'added', fileId: rel, timestamp: Date.now(), bytesDelta, linesDelta, complexityDelta, functionsDelta, impactedFiles: [] }, snapshot: currentSnapshot });
+          log('WATCH', \`\${label} \${rel} | 体积 \${formatDelta(bytesDelta, ' B')}, 行数 \${formatDelta(linesDelta)}, 函数 \${formatDelta(functionsDelta)}, 复杂度 \${formatDelta(complexityDelta)} | 重扫 \${lastScanMs}ms | 已通知 \${clients.size} 个客户端\`);
+        }
       }
     }, 280));
   });
+  watchStatus = '监听中 (fs.watch recursive)';
 } catch (err) {
-  console.warn('[CodeLens Agent] fs.watch unavailable:', err.message);
+  watchStatus = \`不可用 (\${err.message})\`;
+  log('WARN', \`fs.watch 文件监控不可用: \${err.message}\`);
 }
 
+server.on('error', (err) => {
+  log('ERROR', \`服务启动失败 (\${HOST}:\${PORT}): \${err.message}\`);
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
-  console.log(\`[CodeLens Agent] Watching \${TARGET_DIR}\`);
-  console.log(\`[CodeLens Agent] WebSocket: ws://\${HOST}:\${PORT}\${TOKEN ? '?token=' + TOKEN : ''}\`);
+  const s = currentSnapshot.summary;
+  const wsUrl = \`ws://\${HOST}:\${PORT}\${TOKEN ? '?token=' + TOKEN : ''}\`;
+  console.log('');
+  console.log('============================================================');
+  console.log('  CodeLens Local Analysis Agent 已启动');
+  console.log('============================================================');
+  log('INFO', \`项目名称: \${currentSnapshot.projectName}\`);
+  log('INFO', \`扫描目录: \${TARGET_DIR}\`);
+  log('INFO', \`文件监控: \${watchStatus}\`);
+  log('INFO', \`安全设置: Token \${TOKEN ? '已启用' : '未启用'} | 代码读取(file:read) \${ALLOW_READ ? '允许' : '已禁用 (--no-read)'}\`);
+  log('SCAN', \`初始扫描完成 (耗时 \${lastScanMs}ms):\`);
+  log('SCAN', \`  文件总数: \${s.fileCount} (\${formatLangBreakdown(s.languageCounts)})\`);
+  log('SCAN', \`  代码规模: \${formatBytes(s.totalBytes)} | 总行数 \${s.totalLines} | 代码行 \${s.totalCodeLines}\`);
+  log('SCAN', \`  结构指标: \${s.totalFunctions} 个函数 | \${currentSnapshot.edges.length} 条依赖边 | 平均复杂度 \${s.avgComplexity} (最高 \${s.maxComplexity})\`);
+  log('SCAN', \`  风险分布: 高 \${s.highRiskCount} / 中 \${s.mediumRiskCount} / 低 \${s.lowRiskCount} | 循环依赖 \${s.circularCount} 组\`);
+  console.log('------------------------------------------------------------');
+  log('READY', \`WebSocket 地址: \${wsUrl}\`);
+  log('READY', \`健康检查接口:   http://\${HOST}:\${PORT}\`);
+  log('HINT', '此端口为 Agent 数据服务（非 Web 界面）。');
+  log('HINT', '请在另一个终端运行: bash start.sh');
+  log('HINT', \`然后打开 http://localhost:3000 ->「本地 Agent」-> 连接 \${wsUrl}\`);
+  console.log('============================================================');
+  console.log('');
 });
 `;
 }
