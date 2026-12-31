@@ -1,0 +1,458 @@
+export const AGENT_FILENAME = 'codelens-agent.mjs';
+
+export function buildAgentScript(): string {
+  return `#!/usr/bin/env node
+/**
+ * CodeLens Local Analysis Agent (Zero-Dependency Standalone Node.js Script)
+ * Supports: JS / TS / JSX / TSX / MJS / CJS and Python (.py)
+ *
+ * Usage:
+ *   node codelens-agent.mjs --dir ./my-project --port 4789
+ *   node codelens-agent.mjs --dir ./my-project --port 4789 --token my-secret
+ *   node codelens-agent.mjs --dir ./my-project --export report.json
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { URL } from 'node:url';
+
+const args = parseArgs(process.argv.slice(2));
+const TARGET_DIR = path.resolve(args.dir || process.cwd());
+const PORT = Number(args.port || 4789);
+const HOST = args.host || '127.0.0.1';
+const TOKEN = args.token || '';
+const EXPORT_PATH = args.export || '';
+const ALLOW_READ = args['no-read'] ? false : true;
+
+const IGNORE_DIRS = new Set([
+  'node_modules', '.git', 'dist', 'build', 'out', '.next', '.vite',
+  '__pycache__', '.venv', 'venv', '.mypy_cache', '.pytest_cache',
+  'coverage', '.turbo', '.cache',
+]);
+
+const EXT_LANG = {
+  '.ts': 'ts', '.tsx': 'tsx', '.js': 'js', '.jsx': 'jsx',
+  '.mjs': 'js', '.cjs': 'js', '.py': 'py',
+};
+const RESOLVE_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py'];
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) out[key] = true;
+      else { out[key] = next; i++; }
+    }
+  }
+  return out;
+}
+
+function toPosix(p) { return p.split(path.sep).join('/'); }
+
+function walkFiles(dir, list = []) {
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return list; }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORE_DIRS.has(entry.name)) walkFiles(full, list);
+    } else if (entry.isFile()) {
+      if (EXT_LANG[path.extname(entry.name).toLowerCase()]) list.push(full);
+    }
+  }
+  return list;
+}
+
+function countLines(content, lang) {
+  const lines = content.split(/\\r?\\n/);
+  let codeLines = 0, commentLines = 0, inBlock = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (lang === 'py') { if (line.startsWith('#')) commentLines++; else codeLines++; }
+    else {
+      if (inBlock) { commentLines++; if (line.includes('*/')) inBlock = false; }
+      else if (line.startsWith('//')) commentLines++;
+      else if (line.startsWith('/*')) { commentLines++; if (!line.includes('*/')) inBlock = true; }
+      else codeLines++;
+    }
+  }
+  return { totalLines: lines.length, codeLines, commentLines };
+}
+
+function calcComplexity(text, lang) {
+  let c = 1;
+  if (lang === 'py') {
+    const m = text.match(/\\b(if|elif|for|while|except|with|and|or)\\b/g);
+    c += m ? m.length : 0;
+  } else {
+    const s = text.replace(/\\/\\*[\\s\\S]*?\\*\\//g, '').replace(/\\/\\/.*$/gm, '').replace(/(['"\`])(?:\\\\.|(?!\\1).)*\\1/g, '');
+    const m = s.match(/\\b(if|else\\s+if|for|while|case|catch)\\b|&&|\\|\\||\\?\\?|\\?(?![.:])/g);
+    c += m ? m.length : 0;
+  }
+  return Math.max(1, c);
+}
+
+function calcMaxNesting(text, lang) {
+  let maxDepth = 0;
+  if (lang === 'py') {
+    for (const raw of text.split(/\\r?\\n/)) {
+      if (!raw.trim() || raw.trim().startsWith('#')) continue;
+      const d = Math.floor(raw.match(/^\\s*/)[0].replace(/\\t/g, '    ').length / 4);
+      if (d > maxDepth) maxDepth = d;
+    }
+  } else {
+    let depth = 0;
+    for (const ch of text) {
+      if (ch === '{') { depth++; if (depth > maxDepth) maxDepth = depth; }
+      else if (ch === '}') depth = Math.max(0, depth - 1);
+    }
+  }
+  return Math.min(maxDepth, 12);
+}
+
+function analyzeJsTs(fileId, content, lang) {
+  const lines = content.split(/\\r?\\n/);
+  const functions = [];
+  const exportsList = new Set();
+  const internalImports = [];
+  const externalImports = new Set();
+  const reserved = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'constructor', 'function']);
+  const patterns = [
+    { re: /^\\s*(export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s+([A-Za-z_$][\\w$]*)\\s*\\(([^)]*)\\)/, kind: 'function' },
+    { re: /^\\s*(export\\s+)?(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=]+)?=\\s*(?:async\\s+)?\\(([^)]*)\\)\\s*(?::[^=]+)?=>/, kind: 'arrow' },
+    { re: /^\\s*(?:public|private|protected|static|async|\\s)*([A-Za-z_$][\\w$]*)\\s*\\(([^)]*)\\)\\s*(?::\\s*[^{]+)?\\{\\s*$/, kind: 'method' },
+  ];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const p of patterns) {
+      const m = line.match(p.re);
+      if (!m) continue;
+      const isExported = Boolean(m[1]);
+      const name = p.kind === 'method' ? m[1] : m[2];
+      const rawParams = (p.kind === 'method' ? m[2] : m[3] || '').trim();
+      if (!name || reserved.has(name)) continue;
+      if (functions.some((f) => f.name === name && Math.abs(f.startLine - (i + 1)) <= 1)) continue;
+      const paramsCount = rawParams ? rawParams.split(',').filter(Boolean).length : 0;
+      let endLine = Math.min(lines.length, i + 12), balance = 0, started = false;
+      for (let j = i; j < Math.min(lines.length, i + 260); j++) {
+        for (const ch of lines[j]) { if (ch === '{') { balance++; started = true; } else if (ch === '}') balance--; }
+        if (started && balance <= 0) { endLine = j + 1; break; }
+      }
+      const body = lines.slice(i, endLine).join('\\n');
+      const isComponent = /^[A-Z]/.test(name) && (lang === 'tsx' || lang === 'jsx' || /<[A-Za-z]/.test(body));
+      functions.push({
+        id: \`\${fileId}::\${name}\`, name, fileId, kind: isComponent ? 'component' : p.kind,
+        startLine: i + 1, endLine, paramsCount, complexity: calcComplexity(body, lang),
+        nestingDepth: calcMaxNesting(body, lang), calls: [], exported: isExported,
+      });
+      if (isExported) exportsList.add(name);
+      break;
+    }
+    const expMatch = line.match(/^\\s*export\\s+(?:class|const|let|type|interface)\\s+([A-Za-z_$][\\w$]*)/);
+    if (expMatch) exportsList.add(expMatch[1]);
+  }
+
+  const importRe = /import\\s+(?:([\\s\\S]*?)\\s+from\\s+)?['"]([^'"]+)['"]/g;
+  let im;
+  while ((im = importRe.exec(content)) !== null) {
+    const spec = im[2], clause = (im[1] || '').trim(), symbols = [];
+    const named = clause.match(/\\{([^}]+)\\}/);
+    if (named) named[1].split(',').forEach((s) => { const c = s.trim().split(/\\s+as\\s+/)[0].trim(); if (c) symbols.push(c); });
+    else if (clause) symbols.push(clause.replace(/\\*\\s+as\\s+/, '').trim());
+    if (spec.startsWith('.') || spec.startsWith('/')) internalImports.push({ spec, kind: 'esm', symbols });
+    else externalImports.add(spec);
+  }
+  const reqRe = /require\\(['"]([^'"]+)['"]\\)/g;
+  let rm;
+  while ((rm = reqRe.exec(content)) !== null) {
+    if (rm[1].startsWith('.') || rm[1].startsWith('/')) internalImports.push({ spec: rm[1], kind: 'cjs', symbols: [] });
+    else externalImports.add(rm[1]);
+  }
+  return { functions, exports: Array.from(exportsList), internalImports, externalImports: Array.from(externalImports) };
+}
+
+function analyzePython(fileId, content) {
+  const lines = content.split(/\\r?\\n/);
+  const functions = [];
+  const exportsList = new Set();
+  const internalImports = [];
+  const externalImports = new Set();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const defMatch = line.match(/^(\\s*)(async\\s+)?def\\s+([A-Za-z_][\\w]*)\\s*\\(([^)]*)\\)/);
+    if (defMatch) {
+      const indent = defMatch[1].length, isAsync = Boolean(defMatch[2]), name = defMatch[3];
+      const rawParams = defMatch[4].trim();
+      const paramsCount = rawParams ? rawParams.split(',').map((s) => s.trim()).filter((s) => s && s !== 'self' && s !== 'cls').length : 0;
+      let endLine = lines.length;
+      for (let j = i + 1; j < lines.length; j++) {
+        const l = lines[j];
+        if (!l.trim() || l.trim().startsWith('#')) continue;
+        if (l.match(/^\\s*/)[0].length <= indent) { endLine = j; break; }
+      }
+      const body = lines.slice(i, endLine).join('\\n');
+      functions.push({
+        id: \`\${fileId}::\${name}\`, name, fileId, kind: isAsync ? 'python_async_def' : 'python_def',
+        startLine: i + 1, endLine, paramsCount, complexity: calcComplexity(body, 'py'),
+        nestingDepth: calcMaxNesting(body, 'py'), calls: [], exported: indent === 0 && !name.startsWith('_'),
+      });
+      if (indent === 0 && !name.startsWith('_')) exportsList.add(name);
+    }
+    const fromMatch = line.match(/^\\s*from\\s+([\\w.]+)\\s+import\\s+([^#]+)/);
+    if (fromMatch) {
+      const symbols = fromMatch[2].split(',').map((s) => s.trim().split(/\\s+as\\s+/)[0].trim()).filter(Boolean);
+      internalImports.push({ spec: fromMatch[1], kind: 'python', symbols });
+      externalImports.add(fromMatch[1].split('.')[0]);
+      continue;
+    }
+    const impMatch = line.match(/^\\s*import\\s+([\\w.,\\s]+)/);
+    if (impMatch) {
+      impMatch[1].split(',').forEach((part) => {
+        const mod = part.trim().split(/\\s+as\\s+/)[0].trim();
+        if (mod) { internalImports.push({ spec: mod, kind: 'python', symbols: [] }); externalImports.add(mod.split('.')[0]); }
+      });
+    }
+  }
+  return { functions, exports: Array.from(exportsList), internalImports, externalImports: Array.from(externalImports) };
+}
+
+function resolveImportPath(sourceFileId, spec, kind, allIds) {
+  if (kind === 'python') {
+    const asPath = spec.startsWith('.')
+      ? (() => {
+          const dots = spec.match(/^\\.+/)[0].length;
+          const rest = spec.slice(dots).replace(/\\./g, '/');
+          let baseDir = path.posix.dirname(sourceFileId);
+          for (let i = 1; i < dots; i++) baseDir = path.posix.dirname(baseDir);
+          return path.posix.normalize(path.posix.join(baseDir, rest));
+        })()
+      : spec.replace(/\\./g, '/');
+    if (allIds.has(asPath + '.py')) return asPath + '.py';
+    if (allIds.has(asPath + '/__init__.py')) return asPath + '/__init__.py';
+    return null;
+  }
+  const raw = path.posix.normalize(path.posix.join(path.posix.dirname(sourceFileId), spec));
+  if (allIds.has(raw)) return raw;
+  for (const ext of RESOLVE_EXTS) if (allIds.has(raw + ext)) return raw + ext;
+  for (const ext of RESOLVE_EXTS) if (allIds.has(raw + '/index' + ext)) return raw + '/index' + ext;
+  return null;
+}
+
+function detectCircular(files, edges) {
+  const adj = new Map(); files.forEach((f) => adj.set(f.id, []));
+  edges.forEach((e) => { if (adj.has(e.source) && adj.has(e.target) && e.source !== e.target) adj.get(e.source).push(e.target); });
+  let idx = 0; const indices = new Map(), low = new Map(), stack = [], onStack = new Set(), groups = [];
+  function sc(v) {
+    indices.set(v, idx); low.set(v, idx); idx++; stack.push(v); onStack.add(v);
+    for (const w of adj.get(v) || []) {
+      if (!indices.has(w)) { sc(w); low.set(v, Math.min(low.get(v), low.get(w))); }
+      else if (onStack.has(w)) low.set(v, Math.min(low.get(v), indices.get(w)));
+    }
+    if (low.get(v) === indices.get(v)) {
+      const scc = []; let w;
+      do { w = stack.pop(); onStack.delete(w); scc.push(w); } while (w !== v);
+      if (scc.length > 1) groups.push({ id: \`cycle-\${groups.length + 1}\`, cycle: scc.reverse() });
+    }
+  }
+  for (const f of files) if (!indices.has(f.id)) sc(f.id);
+  const circularIds = new Set();
+  for (const g of groups) {
+    const s = new Set(g.cycle);
+    edges.forEach((e) => { if (s.has(e.source) && s.has(e.target)) circularIds.add(e.id); });
+  }
+  return { groups, circularIds };
+}
+
+function buildSnapshot(churnMap) {
+  const analyzed = walkFiles(TARGET_DIR).map((fp) => {
+    const rel = toPosix(path.relative(TARGET_DIR, fp));
+    const lang = EXT_LANG[path.extname(fp).toLowerCase()];
+    const stat = fs.statSync(fp);
+    const content = fs.readFileSync(fp, 'utf8');
+    const { totalLines, codeLines, commentLines } = countLines(content, lang);
+    const parsed = lang === 'py' ? analyzePython(rel, content) : analyzeJsTs(rel, content, lang);
+    const complexity = parsed.functions.length ? parsed.functions.reduce((s, f) => s + f.complexity, 0) : calcComplexity(content, lang);
+    const maxFunctionComplexity = parsed.functions.reduce((m, f) => Math.max(m, f.complexity), 1);
+    const nestingDepth = calcMaxNesting(content, lang);
+    const maintainability = Math.max(10, Math.min(100, Math.round(100 - complexity * 1.15 - Math.log(Math.max(1, codeLines)) * 3.8 - nestingDepth * 2.2)));
+    return {
+      node: {
+        id: rel, name: path.basename(rel), dir: path.posix.dirname(rel) === '.' ? '(root)' : path.posix.dirname(rel),
+        language: lang, sizeBytes: stat.size, totalLines, codeLines, commentLines, complexity, maxFunctionComplexity,
+        nestingDepth, maintainability, fanIn: 0, fanOut: 0, churnCount: churnMap.get(rel) || 0,
+        functions: parsed.functions, exports: parsed.exports, externalImports: parsed.externalImports.slice(0, 12), lastModified: stat.mtimeMs,
+      },
+      rawImports: parsed.internalImports,
+    };
+  });
+  const files = analyzed.map((a) => a.node);
+  const allIds = new Set(files.map((f) => f.id));
+  const edges = [], edgeKeys = new Set();
+  for (const item of analyzed) {
+    for (const imp of item.rawImports) {
+      const target = resolveImportPath(item.node.id, imp.spec, imp.kind, allIds);
+      if (target && target !== item.node.id && !edgeKeys.has(\`\${item.node.id}->\${target}\`)) {
+        edgeKeys.add(\`\${item.node.id}->\${target}\`);
+        edges.push({ id: \`e-\${edges.length + 1}\`, source: item.node.id, target, kind: imp.kind, symbols: imp.symbols, isCircular: false });
+      }
+    }
+  }
+  const fanIn = new Map(), fanOut = new Map();
+  files.forEach((f) => { fanIn.set(f.id, 0); fanOut.set(f.id, 0); });
+  edges.forEach((e) => { fanOut.set(e.source, (fanOut.get(e.source) || 0) + 1); fanIn.set(e.target, (fanIn.get(e.target) || 0) + 1); });
+  const { groups, circularIds } = detectCircular(files, edges);
+  files.forEach((f) => { f.fanIn = fanIn.get(f.id) || 0; f.fanOut = fanOut.get(f.id) || 0; });
+  edges.forEach((e) => { e.isCircular = circularIds.has(e.id); });
+  const languageCounts = { ts: 0, tsx: 0, js: 0, jsx: 0, py: 0 }, languageBytes = { ts: 0, tsx: 0, js: 0, jsx: 0, py: 0 };
+  let totalBytes = 0, totalLines = 0, totalCodeLines = 0, totalFunctions = 0, complexitySum = 0, maxComplexity = 0, high = 0, med = 0, low = 0;
+  for (const f of files) {
+    languageCounts[f.language]++; languageBytes[f.language] += f.sizeBytes;
+    totalBytes += f.sizeBytes; totalLines += f.totalLines; totalCodeLines += f.codeLines; totalFunctions += f.functions.length;
+    complexitySum += f.complexity; if (f.complexity > maxComplexity) maxComplexity = f.complexity;
+    if (f.complexity >= 20) high++; else if (f.complexity >= 10) med++; else low++;
+  }
+  return {
+    projectName: path.basename(TARGET_DIR), rootPath: TARGET_DIR, scannedAt: Date.now(), source: 'agent', files, edges, circularGroups: groups,
+    summary: { fileCount: files.length, totalBytes, totalLines, totalCodeLines, totalFunctions, avgComplexity: files.length ? Number((complexitySum / files.length).toFixed(1)) : 0, maxComplexity, circularCount: groups.length, languageCounts, languageBytes, highRiskCount: high, mediumRiskCount: med, lowRiskCount: low },
+  };
+}
+
+function encodeWsFrame(obj) {
+  const data = Buffer.from(JSON.stringify(obj), 'utf8');
+  const len = data.length;
+  let header;
+  if (len < 126) { header = Buffer.alloc(2); header[0] = 0x81; header[1] = len; }
+  else if (len < 65536) { header = Buffer.alloc(4); header[0] = 0x81; header[1] = 126; header.writeUInt16BE(len, 2); }
+  else { header = Buffer.alloc(10); header[0] = 0x81; header[1] = 127; header.writeBigUInt64BE(BigInt(len), 2); }
+  return Buffer.concat([header, data]);
+}
+
+function decodeWsFrames(buffer) {
+  const messages = []; let offset = 0;
+  while (offset + 2 <= buffer.length) {
+    const opcode = buffer[offset] & 0x0f;
+    const masked = (buffer[offset + 1] & 0x80) !== 0;
+    let payloadLen = buffer[offset + 1] & 0x7f, cursor = offset + 2;
+    if (payloadLen === 126) { if (cursor + 2 > buffer.length) break; payloadLen = buffer.readUInt16BE(cursor); cursor += 2; }
+    else if (payloadLen === 127) { if (cursor + 8 > buffer.length) break; payloadLen = Number(buffer.readBigUInt64BE(cursor)); cursor += 8; }
+    const maskLen = masked ? 4 : 0;
+    if (cursor + maskLen + payloadLen > buffer.length) break;
+    let payload = buffer.subarray(cursor + maskLen, cursor + maskLen + payloadLen);
+    if (masked) {
+      const mask = buffer.subarray(cursor, cursor + 4), unmasked = Buffer.alloc(payloadLen);
+      for (let i = 0; i < payloadLen; i++) unmasked[i] = payload[i] ^ mask[i % 4];
+      payload = unmasked;
+    }
+    if (opcode === 0x08) messages.push({ close: true });
+    else if (opcode === 0x01) messages.push({ text: payload.toString('utf8') });
+    offset = cursor + maskLen + payloadLen;
+  }
+  return { messages, remaining: buffer.subarray(offset) };
+}
+
+const churnMap = new Map();
+let currentSnapshot = buildSnapshot(churnMap);
+
+if (EXPORT_PATH) {
+  const outPath = path.resolve(EXPORT_PATH);
+  fs.writeFileSync(outPath, JSON.stringify(currentSnapshot, null, 2), 'utf8');
+  console.log(\`[CodeLens Agent] Exported to \${outPath} (\${currentSnapshot.summary.fileCount} files)\`);
+  if (!args.serve) process.exit(0);
+}
+
+const clients = new Set();
+const broadcast = (payload) => { const f = encodeWsFrame(payload); for (const s of clients) if (!s.destroyed) s.write(f); };
+
+const server = http.createServer((req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify({ status: 'ok', project: currentSnapshot.projectName, files: currentSnapshot.summary.fileCount }));
+});
+
+server.on('upgrade', (req, socket) => {
+  const u = new URL(req.url || '/', \`http://\${HOST}:\${PORT}\`);
+  if (TOKEN && u.searchParams.get('token') !== TOKEN) { socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n'); socket.destroy(); return; }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) { socket.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(\`HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: \${accept}\\r\\n\\r\\n\`);
+  clients.add(socket);
+  socket.write(encodeWsFrame({ type: 'snapshot:init', payload: currentSnapshot }));
+
+  let buf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    const { messages, remaining } = decodeWsFrames(buf); buf = remaining;
+    for (const msg of messages) {
+      if (msg.close) { socket.end(); return; }
+      try {
+        const cmd = JSON.parse(msg.text || '{}');
+        if (cmd.type === 'snapshot:refresh') {
+          currentSnapshot = buildSnapshot(churnMap);
+          socket.write(encodeWsFrame({ type: 'snapshot:init', payload: currentSnapshot }));
+        } else if (cmd.type === 'file:read' && ALLOW_READ && cmd.fileId) {
+          const safe = path.resolve(TARGET_DIR, cmd.fileId);
+          if (safe.startsWith(TARGET_DIR) && fs.existsSync(safe)) {
+            socket.write(encodeWsFrame({ type: 'file:content', fileId: cmd.fileId, snippet: fs.readFileSync(safe, 'utf8').slice(0, 16000) }));
+          }
+        }
+      } catch {}
+    }
+  });
+  socket.on('close', () => clients.delete(socket));
+  socket.on('error', () => clients.delete(socket));
+});
+
+const timers = new Map();
+try {
+  fs.watch(TARGET_DIR, { recursive: true }, (_ev, filename) => {
+    if (!filename) return;
+    const rel = toPosix(filename);
+    if (rel.split('/').some((p) => IGNORE_DIRS.has(p))) return;
+    if (!EXT_LANG[path.extname(rel).toLowerCase()]) return;
+    if (timers.has(rel)) clearTimeout(timers.get(rel));
+    timers.set(rel, setTimeout(() => {
+      timers.delete(rel);
+      const full = path.join(TARGET_DIR, filename);
+      const prev = currentSnapshot.files.find((f) => f.id === rel);
+      if (!fs.existsSync(full) && prev) {
+        currentSnapshot = buildSnapshot(churnMap);
+        broadcast({ type: 'file:removed', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: 'removed', fileId: rel, timestamp: Date.now(), bytesDelta: -prev.sizeBytes, linesDelta: -prev.totalLines, complexityDelta: -prev.complexity, functionsDelta: -prev.functions.length, impactedFiles: [] }, snapshot: currentSnapshot });
+      } else if (fs.existsSync(full)) {
+        churnMap.set(rel, (churnMap.get(rel) || 0) + 1);
+        const nextSnap = buildSnapshot(churnMap);
+        const next = nextSnap.files.find((f) => f.id === rel);
+        currentSnapshot = nextSnap;
+        if (next) broadcast({ type: prev ? 'file:changed' : 'file:added', event: { id: \`evt-\${Date.now()}-\${Math.random().toString(36).slice(2, 7)}\`, type: prev ? 'modified' : 'added', fileId: rel, timestamp: Date.now(), bytesDelta: next.sizeBytes - (prev?.sizeBytes || 0), linesDelta: next.totalLines - (prev?.totalLines || 0), complexityDelta: next.complexity - (prev?.complexity || 0), functionsDelta: next.functions.length - (prev?.functions.length || 0), impactedFiles: [] }, snapshot: currentSnapshot });
+      }
+    }, 280));
+  });
+} catch (err) {
+  console.warn('[CodeLens Agent] fs.watch unavailable:', err.message);
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(\`[CodeLens Agent] Watching \${TARGET_DIR}\`);
+  console.log(\`[CodeLens Agent] WebSocket: ws://\${HOST}:\${PORT}\${TOKEN ? '?token=' + TOKEN : ''}\`);
+});
+`;
+}
+
+export function downloadAgentScript() {
+  const blob = new Blob([buildAgentScript()], { type: 'text/javascript;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = AGENT_FILENAME;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
